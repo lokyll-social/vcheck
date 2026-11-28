@@ -115,6 +115,26 @@ rerun/formal failure fails the claim, a rerun/formal pass supports it,
 and if no mechanical check ran the verdict is **UNRESOLVED**, with
 both objections and both test outcomes recorded.
 
+## Critic-test environment and crashed tests
+
+A critic's test runs in the run's sandbox with the submitted artifacts
+reachable: copies of the submitted code / Lean file sit in the sandbox
+under their original filenames and as `submitted_code.py` /
+`submitted.lean`, and the test's environment provides
+`VCHECK_TARGET_FILE` (the primary artifact), `VCHECK_TARGET_CODE`,
+`VCHECK_TARGET_LEAN` and `VCHECK_SANDBOX` as absolute paths. Critics
+are instructed to write tests against those paths - never to guess
+locations, and never to treat a missing file as evidence.
+
+A test that crashes - traceback or unhandled exception (including a
+missing-file failure), or an interpreter-error exit - is recorded as
+`errored (objection neither confirmed nor refuted)`: it is not graded,
+it decides nothing, and the verdict falls back to the other checks.
+That is distinct from `invalid`: an invalid test ran cleanly but
+merely declared its conclusion. This matters because a test that
+trips over its own environment must not be able to fail - or pass - a
+submission it never actually examined.
+
 ## Verdicts
 
 - **FAIL** — rerun contradicts, or a critic objection is confirmed by

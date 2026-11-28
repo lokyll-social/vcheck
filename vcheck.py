@@ -32,6 +32,17 @@ Verdict rules:
   is INVALID: its objection is neither confirmed nor refuted, it is
   recorded as critic_test = "invalid (test did not react to mutation)",
   and the verdict falls back to the other checks.
+  A critic test that CRASHES (traceback / unhandled exception /
+  interpreter-error exit) is ERRORED, a distinct outcome: recorded as
+  critic_test = "errored (objection neither confirmed nor refuted)",
+  it is not graded, it decides nothing, and the verdict falls back to
+  the other checks. A confirmation or a refutation is only recorded
+  when the test runs cleanly (exit 0, or exit 1 with no traceback).
+  Critic tests run with the submitted artifacts reachable: copies sit
+  in the test sandbox under their original filenames and as
+  submitted_code.py / submitted.lean, and the environment variables
+  VCHECK_TARGET_FILE (primary artifact), VCHECK_TARGET_CODE and
+  VCHECK_TARGET_LEAN hold absolute paths to those copies.
   With --critics 2, two independent critics answer (each api or agent;
   neither sees the other's answer). If they DISAGREE - one objection
   confirmed by its test, the other's attack failed - the mechanical
@@ -90,6 +101,15 @@ CRITIC_SYSTEM = (
     "broken) copy of the target, and a test whose verdict cannot react - one "
     "that merely declares its conclusion - is discarded as invalid. Where "
     "possible, make the test read or execute the submitted artifact itself."
+    "\nThe submitted artifact is available to your test: a copy sits in your "
+    "test's working directory under its original filename and as "
+    "submitted.lean / submitted_code.py, and the environment variables "
+    "VCHECK_TARGET_FILE (the primary artifact), VCHECK_TARGET_CODE and "
+    "VCHECK_TARGET_LEAN hold absolute paths to it. Write your test against "
+    "those paths - never guess locations, and never treat a missing file "
+    "as evidence for your objection. Your test must run cleanly: a test "
+    "that crashes (traceback or unhandled exception) is recorded as "
+    "errored and its verdict is discarded - neither confirmed nor refuted."
 )
 
 
@@ -118,12 +138,15 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2, ensure_ascii=False))
 
 
-def exec_python(code_path, cwd, timeout):
-    """Run a python file, capture everything. Returns dict with status."""
+def exec_python(code_path, cwd, timeout, env=None):
+    """Run a python file, capture everything. Returns dict with status.
+    `env`, when given, replaces the child environment (callers build it
+    from os.environ plus their additions)."""
     try:
         proc = subprocess.run(
             [sys.executable, str(code_path)],
             cwd=str(cwd), capture_output=True, text=True, timeout=timeout,
+            env=env,
         )
         return {"status": "ran", "exit_code": proc.returncode,
                 "stdout": proc.stdout, "stderr": proc.stderr}
@@ -233,8 +256,40 @@ def test_decides_by_computation(src):
     return False
 
 
+def target_env(sandbox, code_name, lean_name):
+    """Environment for a critic test run in `sandbox`: the current
+    environment plus VCHECK_* variables pointing at the artifact
+    copies inside that sandbox (see the module docstring)."""
+    env = dict(os.environ)
+    env["VCHECK_SANDBOX"] = str(sandbox)
+    if code_name:
+        env["VCHECK_TARGET_CODE"] = str(sandbox / "submitted_code.py")
+    if lean_name:
+        env["VCHECK_TARGET_LEAN"] = str(sandbox / "submitted.lean")
+    primary = env.get("VCHECK_TARGET_LEAN") or env.get("VCHECK_TARGET_CODE")
+    if primary:
+        env["VCHECK_TARGET_FILE"] = primary
+    return env
+
+
+def test_errored(t):
+    """True if a critic test crashed rather than delivering a verdict:
+    a Python traceback on stderr (an unhandled exception - this covers
+    FileNotFoundError and other missing-file failures), a signal or
+    missing exit code, or an interpreter-error exit (>= 2). Clean
+    verdicts are exit 0 (objection confirmed) and exit 1 with no
+    traceback (objection refuted)."""
+    if t.get("status") != "ran":
+        return False
+    if "Traceback (most recent call last)" in (t.get("stderr") or ""):
+        return True
+    ec = t.get("exit_code")
+    return ec is None or ec < 0 or ec >= 2
+
+
 def grade_critic_test(test_code, code_text, lean_text, run_dir, timeout,
-                      orig_exit_code, mutant_name="mutant"):
+                      orig_exit_code, mutant_name="mutant",
+                      code_name=None, lean_name=None):
     """Grade a critic's checkable test by mutation.
 
     The test is re-run in a mirrored sandbox (run_dir/<mutant_name>/
@@ -259,14 +314,20 @@ def grade_critic_test(test_code, code_text, lean_text, run_dir, timeout,
     if code_text is not None:
         mutant = mutate_code_text(code_text)
         (msandbox / "submitted_code.py").write_text(mutant)
+        if code_name and code_name != "submitted_code.py":
+            (msandbox / code_name).write_text(mutant)
         (mutant_root / "submitted_code.py").write_text(mutant)
     if lean_text is not None:
         mutant = mutate_lean_text(lean_text)
+        (msandbox / "submitted.lean").write_text(mutant)
+        if lean_name and lean_name != "submitted.lean":
+            (msandbox / lean_name).write_text(mutant)
         (mutant_root / "submitted.lean").write_text(mutant)
         (mutant_root / "check.lean").write_text(mutant)
     tpath = msandbox / "critic_test.py"
     tpath.write_text(test_code)
-    m = exec_python(tpath, msandbox, timeout)
+    m = exec_python(tpath, msandbox, timeout,
+                    env=target_env(msandbox, code_name, lean_name))
     (mutant_root / "mutant_stdout.txt").write_text(m["stdout"])
     (mutant_root / "mutant_stderr.txt").write_text(m["stderr"])
     orig_confirmed = (orig_exit_code == 0)
@@ -431,7 +492,8 @@ def parse_critic_response(raw):
         return None
 
 
-def call_agent_critic(run_dir, claim, code_text, timeout_s, stem="critic"):
+def call_agent_critic(run_dir, claim, code_text, timeout_s, stem="critic",
+                      code_name=None, lean_name=None):
     """Agent critic: file exchange inside the run folder.
 
     Writes <stem>_request.json (the claim, the supporting code if any,
@@ -450,9 +512,22 @@ def call_agent_critic(run_dir, claim, code_text, timeout_s, stem="critic"):
         "claim": claim,
         "supporting_code": code_text,
         "instructions": CRITIC_SYSTEM,
+        "target": {
+            "note": ("The submitted artifact is copied into the sandbox "
+                     "where your checkable_test will run: under its "
+                     "original filename and as submitted.lean / "
+                     "submitted_code.py. The test's environment provides "
+                     "VCHECK_TARGET_FILE (primary artifact), "
+                     "VCHECK_TARGET_CODE, VCHECK_TARGET_LEAN and "
+                     "VCHECK_SANDBOX as absolute paths. Write the test "
+                     "against those - a missing file is never evidence, "
+                     "and a crashing test is recorded as errored and "
+                     "discarded."),
+            "sandbox_copies": [n for n in (code_name, lean_name) if n],
+        },
         "response_format": {
             "objection": "<your objection, or empty string if the claim survives your attack>",
-            "checkable_test": "<Python code that exits 0 if your objection is CORRECT (the claim fails) and exits non-zero if your objection is wrong; or null if no executable test exists>",
+            "checkable_test": "<Python code that exits 0 if your objection is CORRECT (the claim fails) and exits non-zero if your objection is wrong; or null if no executable test exists. The submitted artifact is reachable via the VCHECK_TARGET_FILE env var and as a copy in the test's working directory - see the target note.>",
             "confidence": "<number 0.0-1.0>",
         },
         "respond_with": ("Write your answer as ONE JSON object with exactly the "
@@ -490,7 +565,8 @@ def call_agent_critic(run_dir, claim, code_text, timeout_s, stem="critic"):
 
 
 def run_one_critic(idx, mode, cfg, run_dir, sandbox, claim, code_text,
-                   lean_text, timeout, agent_timeout):
+                   lean_text, timeout, agent_timeout,
+                   code_name=None, lean_name=None):
     """Run one critic (either mode) and, if it objects, the critic's own
     test (executed, then graded by mutation - step 1).
 
@@ -501,6 +577,7 @@ def run_one_critic(idx, mode, cfg, run_dir, sandbox, claim, code_text,
       confirmed    objection + informative test that exited 0
       refuted      objection + informative test that exited non-zero
       invalid      objection + test graded uninformative
+      errored      objection + test that crashed (not graded)
       untested     objection without an executable test, or test timeout
       no_objection the critic attacked and found nothing
       unavailable  the critic could not be reached
@@ -511,7 +588,8 @@ def run_one_critic(idx, mode, cfg, run_dir, sandbox, claim, code_text,
     rec = {"index": idx, "mode": mode}
     if mode == "agent":
         raw, parsed, err, note = call_agent_critic(
-            run_dir, claim, code_text, agent_timeout, stem=stem)
+            run_dir, claim, code_text, agent_timeout, stem=stem,
+            code_name=code_name, lean_name=lean_name)
     else:
         raw, parsed, err = call_critic(cfg, claim, code_text)
         note = None
@@ -542,17 +620,25 @@ def run_one_critic(idx, mode, cfg, run_dir, sandbox, claim, code_text,
         tpath = sandbox / (stem + "_test.py")
         tpath.write_text(test_code)
         (run_dir / (stem + "_test.py")).write_text(test_code)
-        t = exec_python(tpath, sandbox, timeout)
+        t = exec_python(tpath, sandbox, timeout,
+                        env=target_env(sandbox, code_name, lean_name))
         (run_dir / (stem + "_test_stdout.txt")).write_text(t["stdout"])
         (run_dir / (stem + "_test_stderr.txt")).write_text(t["stderr"])
-        if t["status"] == "ran":
+        if t["status"] == "ran" and test_errored(t):
+            # A crashed test delivered no verdict: its objection is
+            # neither confirmed nor refuted, it is not graded, and the
+            # overall verdict falls back to the other checks.
+            t["verdict"] = "errored (objection neither confirmed nor refuted)"
+            rec["outcome"] = "errored"
+        elif t["status"] == "ran":
             # Grade the test before trusting its verdict (mutation
             # check): an uninformative test's objection is neither
             # confirmed nor refuted and must not decide the verdict.
             t["mutation"] = grade_critic_test(
                 test_code, code_text, lean_text, run_dir, timeout,
                 t["exit_code"],
-                mutant_name="mutant" if idx == 1 else "mutant%d" % idx)
+                mutant_name="mutant" if idx == 1 else "mutant%d" % idx,
+                code_name=code_name, lean_name=lean_name)
             if not t["mutation"]["informative"]:
                 t["verdict"] = "invalid (test did not react to mutation)"
                 rec["outcome"] = "invalid"
@@ -621,10 +707,18 @@ def main():
 
     code_text = Path(args.code).read_text() if args.code else None
     lean_text = Path(args.lean).read_text() if args.lean else None
+    code_name = Path(args.code).name if args.code else None
+    lean_name = Path(args.lean).name if args.lean else None
     if code_text is not None:
         (run_dir / "submitted_code.py").write_text(code_text)
+        (sandbox / "submitted_code.py").write_text(code_text)
+        if code_name != "submitted_code.py":
+            (sandbox / code_name).write_text(code_text)
     if lean_text is not None:
         (run_dir / "submitted.lean").write_text(lean_text)
+        (sandbox / "submitted.lean").write_text(lean_text)
+        if lean_name != "submitted.lean":
+            (sandbox / lean_name).write_text(lean_text)
     write_json(run_dir / "submission.json",
                {"vcheck_record": RECORD_VERSION, "timestamp": stamp,
                 "claim": args.claim,
@@ -635,6 +729,7 @@ def main():
     mechanical_pass = False
     unresolved_objection = False
     invalid_test = False
+    errored_test = False
 
     # ---- Check 1: rerun -------------------------------------------------
     if code_text is not None:
@@ -669,7 +764,8 @@ def main():
     for idx, mode in enumerate(modes, start=1):
         rec = run_one_critic(idx, mode, cfg, run_dir, sandbox, args.claim,
                              code_text, lean_text, args.timeout,
-                             agent_timeout)
+                             agent_timeout,
+                             code_name=code_name, lean_name=lean_name)
         critics.append(rec)
         stem = "critic" if idx == 1 else "critic%d" % idx
         results[stem] = critic_summary(rec)
@@ -682,6 +778,8 @@ def main():
             unresolved_objection = True
         elif rec["outcome"] == "invalid":
             invalid_test = True
+        elif rec["outcome"] == "errored":
+            errored_test = True
 
     # ---- Check 4: formal (Lean) -----------------------------------------
     lean_info = {}
@@ -772,8 +870,8 @@ def main():
     # the mechanical side supports the claim and it passes; if no
     # mechanical check ran at all, the verdict is UNRESOLVED. A
     # confirmed objection whose fellow critic was unavailable,
-    # unparseable, invalid or untested is NOT a disagreement - it
-    # decides on its own, as in v1.
+    # unparseable, invalid, errored or untested is NOT a disagreement
+    # - it decides on its own, as in v1.
     confirmed = [c for c in critics if c["outcome"] == "confirmed"]
     disagreement = False
     if len(critics) == 2:
@@ -813,6 +911,10 @@ def main():
     if invalid_test:
         decided_by += ("; critic test invalid (did not react to mutation)"
                        " - objection disregarded")
+    if errored_test:
+        decided_by += ("; critic test errored (objection neither "
+                       "confirmed nor refuted) - verdict rests on the "
+                       "other checks")
 
     record = {"vcheck_record": RECORD_VERSION, "timestamp": stamp,
               "claim": args.claim, "critic_mode": critic_mode,
