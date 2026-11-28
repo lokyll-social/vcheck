@@ -168,4 +168,4 @@ submission it never actually examined.
 
 ## License
 
-MIT — see `LICENSE`. Copyright (c) 2026 Paras Rana.
+MIT — see `LICENSE`. Copyright (c) 2026 Pardeep Rana.
