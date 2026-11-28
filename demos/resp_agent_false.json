@@ -1,0 +1,1 @@
+{"checkable_test":"n = 40\nv = n*n + n + 41\nassert v == 41*41, v\nprint('counterexample n=40 ->', v)","confidence":0.99,"objection":"Not prime for all positive n: at n=40, n^2+n+41 = 1681 = 41^2, which is composite. The submitted code only tests n=1..39."}

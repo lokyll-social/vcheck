@@ -1,0 +1,1 @@
+{"critic":{"agent_timeout":600,"api_key_path":"~/.config/vcheck/api.key","api_url":"https://api.moonshot.ai/v1/chat/completions","count":1,"mode":"api","mode2":null,"model":"kimi-k3","provider":"kimi","temperature":null}}
