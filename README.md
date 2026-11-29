@@ -308,6 +308,11 @@ Real bundles from actual runs live in `demos/`: `example_meaning.md`
 / `example_meaning.json` (a small one) and
 `example_meaning_star_lemma.md` / `example_meaning_star_lemma.json`
 (a full circuit lower bound from a P vs NP proof campaign).
+`randic-conjecture9-vcheck.md` is a complete run report on an
+external result — Conjecture 9 of Akbari et al. (the Randić index
+bounded below by the matching number), solved for the first time on
+Left to Solve — with the verdict record, both critics (a subagent
+and Grok), and the full meaning bundle.
 `resp_explainer_true.json` is an example agent-mode explainer
 response in the exact shape the explainer chair accepts.
 
