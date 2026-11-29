@@ -1,16 +1,23 @@
 # vcheck
 
-A verification pipeline for AI-produced results. No single model is
+**Verify it. Then understand it.**
+
+A verification pipeline for AI-produced results — and a meaning layer
+that explains what a verified result actually says. No single model is
 trusted: a result passes only when it survives checks that are
-*executed*, not narrated.
+*executed*, not narrated. And once it passes, vcheck can translate it
+into plain words for humans and structured notes for other AIs, so
+the result's *meaning* travels with its verdict.
 
 AI systems now produce proofs, computations, and claims far faster than
-anyone can check them by hand. vcheck is a small, local, open tool that
-runs every submission through one loop — formal check, reproducible
-rerun, and a critic whose own objections are themselves executed and
-graded — and writes a persistent record of every step, so a human can
-audit *why* something passed or failed instead of taking a model's
-word for it.
+anyone can check them by hand — and faster than anyone can understand
+them. vcheck is a small, local, open tool that runs every submission
+through one loop — formal check, reproducible rerun, and a critic whose
+own objections are themselves executed and graded — writes a persistent
+record of every step, and then explains the result: what it says, how
+its argument works, what is genuinely new in it, and what it makes
+possible. A human can audit *why* something passed, and *what it
+means*, instead of taking a model's word for either.
 
 ## The loop
 
@@ -47,6 +54,12 @@ word for it.
    `ledger.jsonl`. Records carry `"vcheck_record": 1`. Nothing lives
    only in memory.
 
+8. **Meaning (optional)** — after a PASS, `check --explain` (or
+   `explain --run <dir>` on any completed run) attaches a meaning
+   bundle to the run: `meaning.md` for humans, `meaning.json` for
+   other AIs. A translation, never a second verdict — see
+   *Meaning layer (explain)* below.
+
 ## Install
 
 - Python 3.10+ (standard library only — no pip installs).
@@ -79,6 +92,14 @@ python3 vcheck.py check \
 python3 vcheck.py check \
   --claim "one_add_one: 1 + 1 = 2." \
   --lean demos/true.lean --expect-theorem one_add_one
+
+# explain a verified run: attaches meaning.md (for humans) and
+# meaning.json (for other AIs) to the run folder
+python3 vcheck.py explain --run runs/<timestamp>
+
+# or attach the meaning bundle automatically whenever a check passes
+python3 vcheck.py check --explain \
+  --claim "..." --lean proof.lean --expect-theorem my_theorem
 ```
 
 ## Critic modes
@@ -183,6 +204,26 @@ quota wall) or its answer is unparseable, the attempt is recorded in
 `explainer.json` and the explainer falls back to agent mode — it
 never retries in a loop. If no explainer answers, the outcome is
 recorded honestly as unavailable and no bundle is written.
+
+## A real bundle, in miniature
+
+From a machine-checked circuit lower bound — the star lemma in a
+P vs NP proof campaign — the bundle's opening, compressed:
+
+> **What was proved.** Take a Boolean circuit of AND/OR gates, each
+> reading exactly two wires, computing the incidence function of a
+> star: a set of edges all starting at one input. Any such circuit
+> needs at least as many gates as the star has edges.
+>
+> **The whole idea.** A counting squeeze in three moves: every star
+> edge makes one more input wire *essential*; an essential wire
+> cannot hide from the output's dependency set; and fan-in 2 caps
+> that set at size + 1 — so gates must number at least the edges.
+>
+> **What's new.** The counting idea is classical; what is new is the
+> machine-checked dependency machinery inside the project's own
+> definitions. The bundle also lists what it could *not* determine
+> from the artifact, rather than guessing.
 
 ## Honest limits
 
