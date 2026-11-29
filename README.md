@@ -207,6 +207,28 @@ submission it never actually examined.
 - **UNRESOLVED** — two critics disagreed and no mechanical check could
   break the tie.
 
+## Project mode
+
+`check` takes one claim. `project` takes a whole Lean repository:
+
+```sh
+python3 vcheck.py project --path ~/some-lean-project [--max-files N] [--timeout 300]
+```
+
+It walks the repo's `.lean` files (skipping `.lake/` build output) as
+a tree of single-file units and runs the formal leg on each: the
+sorry/admit/axiom scan, a namespace-qualified theorem inventory, and a
+real compile through the project's own lake environment. Every file
+gets an honest status — pass, fail with the first error lines, error,
+timeout, unavailable — and the run writes one record
+(`runs/<timestamp>-project/project.json`, per-file results and counts)
+plus one ledger line. A `--max-files` cap, when hit, is recorded in
+the record, never silent.
+
+Project mode is phase 1 of the scale roadmap in `ROADMAP.md`:
+per-theorem explaining across a project, and the meaning tower above
+it, are phases 2 and 3.
+
 ## Meaning layer (explain)
 A verdict says a result is correct; it does not say what the result
 *means*. The explain step closes that loop. `vcheck.py explain

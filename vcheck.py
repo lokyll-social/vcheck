@@ -62,6 +62,19 @@ the critic's two modes - "api" (the configured backend) and "agent"
 the run folder). If the API mode is unavailable (e.g. an HTTP 429
 quota wall), the failure is recorded and the explainer falls back to
 agent mode; it never retries in a loop.
+
+Project mode (roadmap phase 1): `vcheck.py project --path <repo>`
+runs the CHECK leg over a whole repo - the unit never grows (one
+file at a time), the repo is walked as a tree of units. Per .lean
+file: the sorry/admit/axiom scan, a theorem/lemma inventory with
+namespace-qualified names, and a compile verdict in the project's
+own environment (`lake env lean` for a lake project, plain `lean`
+otherwise), each recorded as itself - pass, fail, error, timeout,
+or unavailable (no toolchain). The run writes runs/<ts>-project/
+project.json and one ledger line (event: project_check). A
+--max-files cap, when hit, is recorded in project.json, never
+applied silently. See ROADMAP.md for phases 2-3 (per-theorem
+explain, the meaning tower, the assembly critic).
 """
 import argparse
 import ast
@@ -1249,6 +1262,221 @@ def critic_summary(rec):
     return "objection raised"
 
 
+# ---------------------------------------------------------------------------
+# Project mode (roadmap phase 1): the check leg over a whole repo.
+
+
+def find_lake_root(path):
+    """Locate the lake project root for `path`: the path itself if it
+    holds a lakefile, else its nearest ancestor that does, else its
+    single immediate child that does (a repo whose project lives one
+    level down, e.g. <repo>/lean). Returns a Path or None."""
+    def has_lakefile(d):
+        return (d / "lakefile.lean").exists() or (d / "lakefile.toml").exists()
+    if has_lakefile(path):
+        return path
+    for anc in path.parents:
+        if has_lakefile(anc):
+            return anc
+    if path.is_dir():
+        kids = [d for d in sorted(path.iterdir())
+                if d.is_dir() and has_lakefile(d)]
+        if len(kids) == 1:
+            return kids[0]
+    return None
+
+
+def lean_theorem_inventory(text):
+    """Every theorem/lemma declared in a Lean file, in source order,
+    each with its namespace-qualified name. Mirrors the namespace-stack
+    walk in lean_qualified_name, but resolves each declaration at its
+    own position, so a bare name reused under different namespaces is
+    qualified correctly each time. Line comments are skipped; like the
+    rest of vcheck's static reading, this is a textual inventory, not
+    a parse."""
+    decls = []
+    stack = []  # namespace names in effect; None marks a `section`
+    decl_re = re.compile(r"(?:theorem|lemma)\s+([A-Za-z0-9_'.]+)")
+    for line in text.splitlines():
+        if line.lstrip().startswith("--"):
+            continue
+        ns = re.match(r"\s*namespace\s+([\w.]+)", line)
+        if ns:
+            stack.append(ns.group(1))
+            continue
+        if re.match(r"\s*section\b", line):
+            stack.append(None)
+            continue
+        en = re.match(r"\s*end(?:\s+([\w.]+))?\s*(?:--.*)?$", line)
+        if en:
+            target = en.group(1)
+            if target is None:
+                if stack:
+                    stack.pop()
+            else:
+                while stack and stack[-1] != target:
+                    stack.pop()
+                if stack:
+                    stack.pop()
+            continue
+        for m in decl_re.finditer(line):
+            prefix = [entry for entry in stack if entry]
+            name = m.group(1)
+            decls.append(".".join(prefix) + "." + name if prefix else name)
+    return decls
+
+
+def compile_project_file(lake_root, fpath, timeout_s, env):
+    """Compile one project file in place and record the outcome as
+    itself: pass / fail (with the first error lines) / timeout /
+    error / unavailable (no toolchain). Under a lake project the file
+    goes through `lake env lean` with the project root as cwd, so its
+    imports resolve exactly as the project's own build sees them;
+    otherwise plain `lean` runs in the file's own directory."""
+    if lake_root is not None:
+        exe = shutil.which("lake", path=env["PATH"])
+        if not exe:
+            return {"status": "unavailable", "exit_code": None}
+        cmd = [exe, "env", "lean", str(fpath)]
+        cwd = str(lake_root)
+    else:
+        exe = shutil.which("lean", path=env["PATH"])
+        if not exe:
+            return {"status": "unavailable", "exit_code": None}
+        cmd = [exe, str(fpath)]
+        cwd = str(fpath.parent)
+    try:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                              timeout=timeout_s, env=env)
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout", "exit_code": None}
+    except OSError as e:
+        return {"status": "error", "exit_code": None, "detail": str(e)}
+    if proc.returncode == 0:
+        return {"status": "pass", "exit_code": 0}
+    combined = (proc.stdout or "") + (proc.stderr or "")
+    err_lines = [ln for ln in combined.splitlines() if "error" in ln][:5]
+    if not err_lines:
+        err_lines = combined.splitlines()[:5]
+    return {"status": "fail", "exit_code": proc.returncode,
+            "first_errors": err_lines}
+
+
+def cmd_project(args):
+    """The `project` subcommand (roadmap phase 1): the check leg over
+    a whole repo. Walks the .lean files under --path in sorted order,
+    excluding .lake/ (dependency sources and build output live there),
+    and for each file records the shortcut scan, the theorem
+    inventory, and the compile verdict. Writes
+    runs/<timestamp>-project/project.json and appends one ledger line
+    (event: project_check). A --max-files cap is recorded in
+    project.json when it cuts the walk short - never silently."""
+    root = Path(args.path).expanduser().resolve()
+    if not root.is_dir():
+        print("project: no directory at %s" % root, file=sys.stderr)
+        return 2
+    RUNS.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_dir = RUNS / (stamp + "-project")
+    n = 1
+    while run_dir.exists():
+        n += 1
+        run_dir = RUNS / ("%s-project-%d" % (stamp, n))
+    run_dir.mkdir(parents=True)
+
+    lake_root = find_lake_root(root)
+    all_files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".lake")
+        for fn in sorted(filenames):
+            if fn.endswith(".lean"):
+                all_files.append(Path(dirpath) / fn)
+    all_files.sort(key=lambda p: str(p.relative_to(root)))
+    total_found = len(all_files)
+    cap = None
+    files = all_files
+    if args.max_files is not None and total_found > args.max_files:
+        files = all_files[:args.max_files]
+        cap = {"max_files": args.max_files, "total_found": total_found,
+               "cap_applied": True}
+
+    env = dict(os.environ)
+    elan_bin = Path.home() / ".elan" / "bin"
+    env["PATH"] = str(elan_bin) + os.pathsep + env.get("PATH", "")
+
+    counts = {"pass": 0, "fail": 0, "error": 0, "timeout": 0,
+              "unavailable": 0}
+    results = []
+    scan_flagged = 0
+    total_theorems = 0
+    for fpath in files:
+        rel = str(fpath.relative_to(root))
+        entry = {"file": rel}
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError as e:
+            entry.update({"compile": "error",
+                          "detail": "unreadable: %s" % e,
+                          "scan": None, "theorems": []})
+            counts["error"] += 1
+            results.append(entry)
+            print("  [error] %s (unreadable)" % rel)
+            continue
+        scan = scan_lean_source(text)
+        entry["scan"] = scan
+        if scan:
+            scan_flagged += 1
+        inv = lean_theorem_inventory(text)
+        entry["theorems"] = inv
+        total_theorems += len(inv)
+        comp = compile_project_file(lake_root, fpath, args.timeout, env)
+        entry["compile"] = comp["status"]
+        if comp.get("exit_code") is not None:
+            entry["exit_code"] = comp["exit_code"]
+        if comp.get("first_errors"):
+            entry["first_errors"] = comp["first_errors"]
+        if comp.get("detail"):
+            entry["detail"] = comp["detail"]
+        counts[comp["status"]] += 1
+        results.append(entry)
+        print("  [%s] %s" % (comp["status"], rel))
+
+    record = {"vcheck_record": RECORD_VERSION, "kind": "project_check",
+              "timestamp": stamp, "path": str(root),
+              "lake_root": str(lake_root) if lake_root is not None else None,
+              "compile_mode": ("lake env lean" if lake_root is not None
+                               else "plain lean"),
+              "timeout_per_file": args.timeout,
+              "files_found": total_found, "files_checked": len(files),
+              "cap": cap, "counts": counts,
+              "files_with_scan_findings": scan_flagged,
+              "theorems_inventoried": total_theorems,
+              "files": results}
+    write_json(run_dir / "project.json", record)
+    with LEDGER.open("a") as f:
+        f.write(json.dumps({"vcheck_record": RECORD_VERSION, "ts": stamp,
+                            "event": "project_check",
+                            "run_dir": str(run_dir), "path": str(root),
+                            "files_found": total_found,
+                            "files_checked": len(files),
+                            "cap_applied": cap is not None,
+                            "counts": counts}) + "\n")
+
+    print("PROJECT CHECK: %d file(s) checked of %d found under %s"
+          % (len(files), total_found, root))
+    print("  compile: %s"
+          % ", ".join("%s %d" % (k, counts[k])
+                      for k in ("pass", "fail", "error", "timeout",
+                                "unavailable")))
+    print("  scan findings in %d file(s); %d theorem/lemma declarations "
+          "inventoried" % (scan_flagged, total_theorems))
+    if cap is not None:
+        print("  CAP APPLIED: --max-files %d of %d found (recorded in "
+              "project.json)" % (args.max_files, total_found))
+    print("Run folder: %s" % run_dir)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(prog="vcheck")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1282,10 +1510,19 @@ def main():
                    help="explainer mode: api (default; configured backend, falls back to agent when unavailable) or agent (file exchange in the run folder)")
     e.add_argument("--explainer-timeout", type=int, default=None,
                    help="agent explainer wait timeout in seconds (default: config explainer.agent_timeout, 600)")
+    p = sub.add_parser("project")
+    p.add_argument("--path", required=True,
+                   help="repo (or project directory) to run the check leg over")
+    p.add_argument("--max-files", type=int, default=None,
+                   help="cap on files checked, in sorted order; recorded in project.json when it cuts the walk short")
+    p.add_argument("--timeout", type=int, default=300,
+                   help="per-file compile timeout in seconds (default 300)")
     args = ap.parse_args()
 
     if args.cmd == "explain":
         return cmd_explain(args)
+    if args.cmd == "project":
+        return cmd_project(args)
 
     cfg = load_config()
     RUNS.mkdir(parents=True, exist_ok=True)
