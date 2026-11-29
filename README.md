@@ -259,6 +259,12 @@ gate are recorded invalid and decide nothing. A roll-up with no
 confirmed objection is recorded as passed — the outcome of the
 check that ran, not a proof that the roll-up is free of overclaim.
 
+Real tower outputs from a run over a slice of a large Lean fleet
+repo are in `demos/`: `example_area_meaning.md`,
+`example_project_meaning.md` / `example_project_meaning.json`, and
+`example_assembly_flagged.json` — the last one a control test: a
+deliberately doctored roll-up, caught and flagged by the gate.
+
 All three phases of the scale roadmap in `ROADMAP.md` are built.
 
 ## Meaning layer (explain)

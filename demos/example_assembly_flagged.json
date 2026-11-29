@@ -1,0 +1,44 @@
+{
+  "vcheck_record": 1,
+  "kind": "assembly_check",
+  "level": "file",
+  "subject": "CP/TriDag.lean (doctored copy)",
+  "requested_mode": "agent",
+  "attempts": [
+    {
+      "mode": "agent",
+      "status": "answered"
+    }
+  ],
+  "generated": "20261129-181011",
+  "meaning_of_passed": "passed records that the assembly critic ran and no objection survived the mechanical citation gate; it is the outcome of the check that ran, not a proof that the roll-up is free of overclaim.",
+  "note": "The assembly critic attacks a roll-up for overclaiming against the bundles beneath it. An objection counts only when the mechanical citation gate confirms its quotes verbatim; a flagged roll-up is flagged here and in the parent project record, never silently believed.",
+  "status": "flagged",
+  "mode": "agent",
+  "objections": [
+    {
+      "claim_quote": "The file also establishes an explicit bound on the size of the witness functions in terms of the line's coefficients.",
+      "child": "PEqualNP.Search.Helpers.CP.fals_isTri",
+      "child_quote": "The proof gives no bound on the size of the witness functions in terms of the line's coefficients; nothing about succinctness can be determined from the artifact.",
+      "kind": "absence",
+      "explanation": "The roll-up asserts a coefficient-size bound on the witness functions as established, but the fals_isTri bundle's cannot_determine list explicitly leaves open whether any such bound exists.",
+      "matched_cannot_determine": "The proof gives no bound on the size of the witness functions in terms of the line's coefficients; nothing about succinctness can be determined from the artifact.",
+      "gate": "confirmed",
+      "gate_reasons": []
+    },
+    {
+      "claim_quote": "The file proves that cutting planes refutations are polynomially equivalent to Frege proofs.",
+      "child": "PEqualNP.Search.Helpers.CP.fals_isTri",
+      "child_quote": "The proof gives no bound on the size of the witness functions in terms of the line's coefficients; nothing about succinctness can be determined from the artifact.",
+      "kind": "contradiction",
+      "explanation": "Bogus objection: the claim sentence does not appear in the roll-up at all.",
+      "gate": "invalid",
+      "gate_reasons": [
+        "claim_quote not found verbatim in the roll-up",
+        "child_quote not found verbatim in child 'PEqualNP.Search.Helpers.CP.fals_isTri'"
+      ]
+    }
+  ],
+  "confirmed_count": 1,
+  "invalid_count": 1
+}
