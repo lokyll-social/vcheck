@@ -124,6 +124,43 @@ which mode produced the critique.
   back to the mechanical checks. `demos/resp_agent_false.json` is an
   example response for the false-claim demo above.
 
+## Choosing who sits in the chairs
+
+**Use a different mind as critic than the one that produced the
+result.** A checker from the same model family as the author cannot
+be audited for leniency — its blind spots are the author's blind
+spots. Different families in the chairs is the cheap form of
+independence, and with two critics it is close to free.
+
+The API chair takes any provider by config alone. The agent chair
+takes **any agent with real access to your machine — files, folders,
+code**: a coding-agent session (a Codex-style CLI agent, a second
+session of your usual agent), an agent app such as Hermes or
+Grok Bot — if it can open a folder and write a file, it can sit in
+the chair. A chat-only app with no file access cannot take a chair
+by itself.
+
+Ways to run it:
+
+1. **One agent as critic.** Start the agent in the vcheck folder (or
+   give it the run folder's path), start the check with
+   `--critic agent`, and tell the agent: *watch this folder; when
+   `critic_request.json` appears, answer it in
+   `critic_response.json`.* The request file carries the full critic
+   instructions and the exact response shape — the agent needs
+   nothing else from you.
+2. **Two different agents as the two critics.** `--critics 2
+   --critic agent --critic2 agent`, one agent per chair: each gets
+   its own request file (`critic_request.json`,
+   `critic2_request.json`), and neither sees the other's answer.
+3. **Mix the chairs.** One critic by API (any provider, by config),
+   the other by agent — independence on one axis, convenience on
+   the other.
+4. **A third agent as explainer.** The meaning layer speaks the same
+   contract (`--explainer agent`, `explainer_request.json` /
+   `explainer_response.json`), so the agent that explains a result
+   can be a different one again from both the author and the critic.
+
 ## Two critics
 
 `--critics 2` runs a second, independent critic (mode via `--critic2`,
