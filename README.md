@@ -292,4 +292,4 @@ P vs NP proof campaign — the bundle's opening, compressed:
 
 ## License
 
-MIT — see `LICENSE`. Copyright (c) 2026 Pardeep Rana.
+MIT — see `LICENSE`. Copyright (c) 2026 Paras.
