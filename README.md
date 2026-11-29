@@ -172,6 +172,8 @@ refuted or empty — is settled by the mechanical evidence: a
 rerun/formal failure fails the claim, a rerun/formal pass supports it,
 and if no mechanical check ran the verdict is **UNRESOLVED**, with
 both objections and both test outcomes recorded.
+`demos/resp_agent_critic2_91prime.json` is a real second-critic
+response — its executed test caught that 91 = 7 × 13.
 
 ## Critic-test environment and crashed tests
 
@@ -241,6 +243,13 @@ quota wall) or its answer is unparseable, the attempt is recorded in
 `explainer.json` and the explainer falls back to agent mode — it
 never retries in a loop. If no explainer answers, the outcome is
 recorded honestly as unavailable and no bundle is written.
+
+Real bundles from actual runs live in `demos/`: `example_meaning.md`
+/ `example_meaning.json` (a small one) and
+`example_meaning_star_lemma.md` / `example_meaning_star_lemma.json`
+(a full circuit lower bound from a P vs NP proof campaign).
+`resp_explainer_true.json` is an example agent-mode explainer
+response in the exact shape the explainer chair accepts.
 
 ## A real bundle, in miniature
 
