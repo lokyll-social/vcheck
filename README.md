@@ -225,9 +225,20 @@ timeout, unavailable — and the run writes one record
 plus one ledger line. A `--max-files` cap, when hit, is recorded in
 the record, never silent.
 
-Project mode is phase 1 of the scale roadmap in `ROADMAP.md`:
-per-theorem explaining across a project, and the meaning tower above
-it, are phases 2 and 3.
+Add `--explain` and project mode also explains what it checked,
+theorem by theorem: every theorem in a passing file gets its own
+meaning bundle, and each file then gets a **roll-up** — one
+`file_meaning.md` / `file_meaning.json` built *only* from that file's
+theorem bundles, never from the source. The roll-up says what the
+file establishes, how its lemmas chain together, and what it hands
+to the rest of the project. Its `cannot_determine` list is computed
+in code as the union of the bundles' lists, so an uncertainty at
+theorem level can never be silently dropped on the way up.
+`--explain-run <run>` explains an existing project run without
+re-checking it.
+
+Phases 1 and 2 of the scale roadmap in `ROADMAP.md` are built; the
+project-level meaning tower and the assembly critic are phase 3.
 
 ## Meaning layer (explain)
 A verdict says a result is correct; it does not say what the result

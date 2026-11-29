@@ -73,8 +73,22 @@ otherwise), each recorded as itself - pass, fail, error, timeout,
 or unavailable (no toolchain). The run writes runs/<ts>-project/
 project.json and one ledger line (event: project_check). A
 --max-files cap, when hit, is recorded in project.json, never
-applied silently. See ROADMAP.md for phases 2-3 (per-theorem
-explain, the meaning tower, the assembly critic).
+applied silently.
+
+Project explain (roadmap phase 2): `project --explain` (or
+`project --explain-run <project-run>` to explain an existing
+project run without re-checking) runs the explainer over every
+theorem of every file that PASSED the check - one meaning bundle
+per theorem, written under the project run folder - and then rolls
+each file's meaning up from its theorem bundles ONLY: the roll-up
+explainer never sees the Lean source, and the bundles'
+cannot_determine lists propagate into the file meaning
+mechanically, as a union computed in code, never as the
+explainer's choice. Files that failed the check are not explained;
+their skip is recorded as itself. The phase writes
+project_explain.json in the project run folder, points project.json
+at it, and appends one ledger line (event: project_explain). See
+ROADMAP.md for phase 3 (the tower, the assembly critic).
 """
 import argparse
 import ast
@@ -948,7 +962,8 @@ def render_meaning_md(payload, resp, erec):
     return "\n".join(out)
 
 
-def run_explainer(run_dir, cfg, mode=None, timeout_s=None):
+def run_explainer(run_dir, cfg, mode=None, timeout_s=None,
+                  append_ledger=True):
     """Explain one completed run and attach the meaning bundle to it.
 
     Mode resolution mirrors the critic: --explainer / config
@@ -959,7 +974,10 @@ def run_explainer(run_dir, cfg, mode=None, timeout_s=None):
     meaning.md / meaning.json only when an explainer answered. Appends
     one ledger line registering the bundle as an attachment to the run
     (a line with "event": "explain" and no "verdict" key, so verdict
-    semantics are untouched). Returns the explainer record dict."""
+    semantics are untouched) - unless append_ledger=False, which
+    project mode uses: it registers its own single project_explain
+    ledger line for the whole phase instead. Returns the explainer
+    record dict."""
     payload = explainer_payload(run_dir)
     ecfg = cfg.get("explainer") or {}
     mode = mode or ecfg.get("mode", "api")
@@ -1051,8 +1069,9 @@ def run_explainer(run_dir, cfg, mode=None, timeout_s=None):
              "claim": (payload["claim"] or "")[:200]}
     if resp is not None:
         entry["meaning_files"] = ["meaning.md", "meaning.json"]
-    with LEDGER.open("a") as f:
-        f.write(json.dumps(entry) + "\n")
+    if append_ledger:
+        with LEDGER.open("a") as f:
+            f.write(json.dumps(entry) + "\n")
     return erec
 
 
@@ -1370,7 +1389,28 @@ def cmd_project(args):
     inventory, and the compile verdict. Writes
     runs/<timestamp>-project/project.json and appends one ledger line
     (event: project_check). A --max-files cap is recorded in
-    project.json when it cuts the walk short - never silently."""
+    project.json when it cuts the walk short - never silently.
+
+    With --explain, the phase-2 explain runs over the fresh run (see
+    run_project_explain). With --explain-run <run>, the check leg is
+    skipped and the explain phase runs over that existing project
+    run instead."""
+    if getattr(args, "explain_run", None):
+        run_dir = Path(args.explain_run).expanduser()
+        if not run_dir.exists():
+            run_dir = RUNS / args.explain_run
+        if not (run_dir / "project.json").exists():
+            print("project: no project run found at %s (project.json "
+                  "missing)" % run_dir, file=sys.stderr)
+            return 2
+        cfg = load_config()
+        return run_project_explain(run_dir.resolve(), cfg,
+                                   mode=args.explainer,
+                                   timeout_s=args.explainer_timeout)
+    if not args.path:
+        print("project: --path is required unless --explain-run is "
+              "given", file=sys.stderr)
+        return 2
     root = Path(args.path).expanduser().resolve()
     if not root.is_dir():
         print("project: no directory at %s" % root, file=sys.stderr)
@@ -1474,6 +1514,712 @@ def cmd_project(args):
         print("  CAP APPLIED: --max-files %d of %d found (recorded in "
               "project.json)" % (args.max_files, total_found))
     print("Run folder: %s" % run_dir)
+    if args.explain:
+        cfg = load_config()
+        return run_project_explain(run_dir, cfg, mode=args.explainer,
+                                   timeout_s=args.explainer_timeout)
+    return 0
+
+
+# ---------------------------------------------------------------------
+# Project explain (roadmap phase 2): per-theorem bundles over a whole
+# project + a file meaning rolled up from the bundles only.
+# ---------------------------------------------------------------------
+
+def _statement_upto_proof(text, start):
+    """Scan `text` from offset `start` for the ':=' that opens a
+    declaration's proof: the first ':=' at bracket depth zero,
+    skipping line comments, block comments and strings. Returns the
+    text before it, whitespace-normalised, or None if the scan runs
+    out. Textual, not a parse - the same standing caveat as the rest
+    of vcheck's static reading of Lean."""
+    depth = 0
+    i = start
+    n = len(text)
+    while i < n:
+        two = text[i:i + 2]
+        if two == "--":
+            j = text.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        if two == "/-":
+            j = text.find("-/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] == "\\":
+                    j += 1
+                j += 1
+            i = j + 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif two == ":=" and depth == 0:
+            return " ".join(text[start:i].split())
+        i += 1
+    return None
+
+
+def lean_theorem_statements(text):
+    """Each inventoried theorem/lemma's statement as written in the
+    source: the declaration text from its keyword up to the ':=' that
+    opens the proof. Mirrors lean_theorem_inventory's namespace walk
+    line for line, so the names line up with the inventory exactly.
+    A declaration whose ':=' is never found maps to None."""
+    lines = text.splitlines()
+    offsets = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln) + 1
+    decls = []  # (qualified name, absolute offset of the keyword)
+    stack = []  # namespace names in effect; None marks a `section`
+    decl_re = re.compile(r"(?:theorem|lemma)\s+([A-Za-z0-9_'.]+)")
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("--"):
+            continue
+        ns = re.match(r"\s*namespace\s+([\w.]+)", line)
+        if ns:
+            stack.append(ns.group(1))
+            continue
+        if re.match(r"\s*section\b", line):
+            stack.append(None)
+            continue
+        en = re.match(r"\s*end(?:\s+([\w.]+))?\s*(?:--.*)?$", line)
+        if en:
+            target = en.group(1)
+            if target is None:
+                if stack:
+                    stack.pop()
+            else:
+                while stack and stack[-1] != target:
+                    stack.pop()
+                if stack:
+                    stack.pop()
+            continue
+        for m in decl_re.finditer(line):
+            prefix = [entry for entry in stack if entry]
+            name = m.group(1)
+            qname = ".".join(prefix) + "." + name if prefix else name
+            decls.append((qname, offsets[i] + m.start()))
+    return {qname: _statement_upto_proof(text, start)
+            for qname, start in decls}
+
+
+ROLLUP_SYSTEM = (
+    "You are the meaning layer of vcheck, a verification pipeline, "
+    "working one level up. A Lean file has already been checked - it "
+    "compiled - and every one of its theorems already has a meaning "
+    "bundle written by the explainer. Your job is TRANSLATION, not "
+    "verification: roll the file's meaning up from the theorem "
+    "bundles beneath it, for a non-specialist human reader and for "
+    "other AIs that may build on the file.\n"
+    "You are given ONLY the file's theorem bundles. You do not have "
+    "the Lean source and you must not reconstruct, guess, or invent "
+    "any of it. Everything you say must be supported by the bundles "
+    "you were given. Where the bundles do not settle something, say "
+    "so in the relevant section and list the aspect in "
+    "cannot_determine.\n"
+    "Answer with ONLY a JSON object, no other text, with exactly "
+    "this shape:\n"
+    '{"what_this_file_establishes": "<what the file, as a whole, '
+    'proves - the headline result and the supporting results, in '
+    'plain words>",\n'
+    ' "how_the_pieces_chain": "<how the theorems fit together: which '
+    'lemmas feed which, where the file\'s weight sits, what the '
+    'payoff theorem is and how the pieces assemble into it. Only '
+    'chains the bundles support>",\n'
+    ' "what_it_hands_on": "<what the rest of a project can now use '
+    'because this file exists: the results, constructions and '
+    'techniques it makes available>",\n'
+    ' "new_questions": ["<a follow-up question this file makes '
+    'askable>"],\n'
+    ' "for_other_ais": {"summary": "<one paragraph: a '
+    'machine-readable summary of the file\'s role and contents>", '
+    '"key_theorems": [{"name": "<theorem name>", "role": "<its role '
+    'in the file>"}], "dependencies": [{"theorem": "<theorem name>", '
+    '"depends_on": ["<theorem it builds on>"]}]},\n'
+    ' "cannot_determine": ["<an aspect the bundles do not settle - '
+    'your own additions only; the bundles\' own cannot_determine '
+    'lists are propagated by the pipeline, not by you>"]}\n'
+    "HONESTY RULES (they override completeness):\n"
+    "- Never assert a dependency between theorems that the bundles "
+    "do not support.\n"
+    "- Never claim for the file anything a theorem bundle lists "
+    "under its cannot_determine.\n"
+    "- Never invent a role for the file in a larger project beyond "
+    "what the bundles state; if the bundles do not say how the file "
+    "is used elsewhere, that belongs in cannot_determine."
+)
+
+ROLLUP_RESPONSE_FORMAT = {
+    "what_this_file_establishes": "<what the file, as a whole, proves, in plain words>",
+    "how_the_pieces_chain": "<which lemmas feed which; where the weight sits; the payoff theorem and how the pieces assemble into it>",
+    "what_it_hands_on": "<what the rest of a project can now use because this file exists>",
+    "new_questions": ["<a follow-up question this file makes askable>"],
+    "for_other_ais": {
+        "summary": "<one paragraph: machine-readable summary of the file's role and contents>",
+        "key_theorems": [{"name": "<theorem name>",
+                          "role": "<its role in the file>"}],
+        "dependencies": [{"theorem": "<theorem name>",
+                          "depends_on": ["<theorem it builds on>"]}],
+    },
+    "cannot_determine": ["<an aspect the bundles do not settle - roll-up's own additions only>"],
+}
+
+
+def validate_rollup_response(obj):
+    """Shape-check a roll-up response (either mode). Returns a
+    normalised dict, or None if the shape is wrong. Mirrors
+    validate_explainer_response: the prose sections must be present
+    as strings - a roll-up that cannot ground a section writes the
+    'Cannot be determined from the bundles:' sentence there instead
+    of omitting it."""
+    if not isinstance(obj, dict):
+        return None
+
+    def req_str(key):
+        v = obj.get(key)
+        return v if isinstance(v, str) else None
+
+    def str_list(v):
+        if isinstance(v, list) and all(isinstance(x, str) for x in v):
+            return list(v)
+        return None
+
+    establishes = req_str("what_this_file_establishes")
+    chain = req_str("how_the_pieces_chain")
+    hands = req_str("what_it_hands_on")
+    if None in (establishes, chain, hands):
+        return None
+    questions = str_list(obj.get("new_questions"))
+    if questions is None:
+        return None
+    foa = obj.get("for_other_ais")
+    if not isinstance(foa, dict):
+        return None
+    summary = foa.get("summary")
+    if not isinstance(summary, str):
+        return None
+    raw_key = foa.get("key_theorems")
+    if not isinstance(raw_key, list):
+        return None
+    key_theorems = []
+    for item in raw_key:
+        if not isinstance(item, dict):
+            return None
+        name, role = item.get("name"), item.get("role")
+        if not isinstance(name, str) or not isinstance(role, str):
+            return None
+        key_theorems.append({"name": name, "role": role})
+    raw_deps = foa.get("dependencies")
+    if not isinstance(raw_deps, list):
+        return None
+    dependencies = []
+    for item in raw_deps:
+        if not isinstance(item, dict):
+            return None
+        thm = item.get("theorem")
+        on = str_list(item.get("depends_on"))
+        if not isinstance(thm, str) or on is None:
+            return None
+        dependencies.append({"theorem": thm, "depends_on": on})
+    cannot = str_list(obj.get("cannot_determine", []))
+    if cannot is None:
+        return None
+    return {"what_this_file_establishes": establishes,
+            "how_the_pieces_chain": chain,
+            "what_it_hands_on": hands,
+            "new_questions": questions,
+            "for_other_ais": {"summary": summary,
+                              "key_theorems": key_theorems,
+                              "dependencies": dependencies},
+            "cannot_determine": cannot}
+
+
+def parse_rollup_response(raw):
+    """Parse and shape-validate a roll-up response body; dict or None."""
+    if raw is None:
+        return None
+    try:
+        return validate_rollup_response(json.loads(raw))
+    except Exception:
+        pass
+    try:
+        start, end = raw.index("{"), raw.rindex("}")
+        return validate_rollup_response(json.loads(raw[start:end + 1]))
+    except Exception:
+        return None
+
+
+def rollup_user_message(file_rel, bundles):
+    """The API-mode roll-up message. It carries the theorem bundles
+    and nothing else - above all, never the Lean source."""
+    return ("FILE: %s\n\n"
+            "THEOREM BUNDLES for this file (the only input; no Lean "
+            "source is provided or may be assumed):\n%s\n"
+            % (file_rel, json.dumps(bundles, indent=2,
+                                    ensure_ascii=False)))
+
+
+def call_rollup_api(cfg, file_rel, bundles):
+    """One roll-up call against the configured backend (the same
+    route the explainer uses). Returns (raw, parsed, error). Exactly
+    one attempt - a quota wall (HTTP 429) is recorded by the caller,
+    never retried in a loop."""
+    ccfg = cfg["critic"]
+    key = Path(ccfg["api_key_path"]).expanduser().read_text().strip()
+    body = {"model": ccfg["model"],
+            "messages": [{"role": "system", "content": ROLLUP_SYSTEM},
+                         {"role": "user",
+                          "content": rollup_user_message(file_rel,
+                                                         bundles)}]}
+    if ccfg.get("temperature") is not None:
+        body["temperature"] = ccfg["temperature"]
+    req = urllib.request.Request(ccfg["api_url"],
+                                 data=json.dumps(body).encode(),
+                                 method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return None, None, "HTTP %d" % e.code
+    except Exception as e:  # network etc.
+        return None, None, "%s: %s" % (type(e).__name__, e)
+    raw = data["choices"][0]["message"]["content"]
+    return raw, parse_rollup_response(raw), None
+
+
+def call_agent_rollup(file_dir, file_rel, bundles, timeout_s):
+    """Agent roll-up: file exchange inside the file's explain folder,
+    mirroring the agent explainer. Writes rollup_request.json - the
+    theorem bundles, the instructions, the required response shape;
+    never the Lean source - then polls for rollup_response.json until
+    timeout_s elapse. Returns (raw, parsed, error, note)."""
+    request = {
+        "vcheck_record": RECORD_VERSION,
+        "rollup_mode": "agent",
+        "file": file_rel,
+        "theorem_bundles": bundles,
+        "instructions": ROLLUP_SYSTEM,
+        "response_format": ROLLUP_RESPONSE_FORMAT,
+        "respond_with": ("Write your answer as ONE JSON object with "
+                         "exactly the response_format shape to a file "
+                         "named rollup_response.json in this same "
+                         "folder."),
+    }
+    req_path = file_dir / "rollup_request.json"
+    write_json(req_path, request)
+    resp_path = file_dir / "rollup_response.json"
+    print("AGENT ROLL-UP: request written to %s" % req_path, flush=True)
+    print("AGENT ROLL-UP: waiting up to %ds for %s"
+          % (timeout_s, resp_path), flush=True)
+    deadline = time.time() + timeout_s
+    while True:
+        if resp_path.exists():
+            raw = resp_path.read_text()
+            parsed = parse_rollup_response(raw)
+            if parsed is not None:
+                return raw, parsed, None, None
+            for _ in range(5):
+                time.sleep(1)
+                raw = resp_path.read_text()
+                parsed = parse_rollup_response(raw)
+                if parsed is not None:
+                    return raw, parsed, None, None
+            return raw, None, None, ("rollup_response.json failed shape "
+                                     "validation")
+        if time.time() >= deadline:
+            return (None, None,
+                    "agent roll-up: no response within %ds" % timeout_s,
+                    None)
+        time.sleep(2)
+
+
+def render_file_meaning_md(file_rel, resp, rrec, cannot):
+    """Render file_meaning.md from a validated roll-up response plus
+    the mechanically propagated cannot_determine union. The
+    translation-not-verification label is part of the template."""
+    if rrec.get("mode") == "api":
+        who = "api mode (%s / %s)" % (rrec.get("provider"),
+                                      rrec.get("model"))
+    else:
+        who = "agent mode (file exchange)"
+    out = []
+    out.append("# File meaning — " + file_rel)
+    out.append("")
+    out.append("> **Translation, not verification.** This file meaning "
+               "was rolled up by vcheck's roll-up explainer (" + who +
+               ") from the file's theorem meaning bundles ONLY - the "
+               "explainer never saw the Lean source. It is not itself "
+               "a check and it does not add to or change any verdict: "
+               "the file's verdict of record comes only from the "
+               "project check's executed compile.")
+    out.append("")
+    out.append("## What this file establishes")
+    out.append("")
+    out.append(resp["what_this_file_establishes"])
+    out.append("")
+    out.append("## How the pieces chain")
+    out.append("")
+    out.append(resp["how_the_pieces_chain"])
+    out.append("")
+    out.append("## What it hands on")
+    out.append("")
+    out.append(resp["what_it_hands_on"])
+    out.append("")
+    out.append("## New questions it opens")
+    out.append("")
+    if resp["new_questions"]:
+        for q in resp["new_questions"]:
+            out.append("- " + q)
+    else:
+        out.append("(The roll-up recorded none.)")
+    foa = resp["for_other_ais"]
+    out.append("")
+    out.append("## For other AIs")
+    out.append("")
+    out.append("**Summary.** " + foa["summary"])
+    out.append("")
+    out.append("**Key theorems**")
+    out.append("")
+    if foa["key_theorems"]:
+        for kt in foa["key_theorems"]:
+            out.append("- `" + kt["name"] + "` — " + kt["role"])
+    else:
+        out.append("- (none recorded)")
+    out.append("")
+    out.append("**Dependencies between theorems**")
+    out.append("")
+    if foa["dependencies"]:
+        for d in foa["dependencies"]:
+            if d["depends_on"]:
+                out.append("- `" + d["theorem"] + "` depends on "
+                           + ", ".join("`" + x + "`"
+                                       for x in d["depends_on"]))
+            else:
+                out.append("- `" + d["theorem"] + "` — no in-file "
+                           "dependencies recorded")
+    else:
+        out.append("- (none recorded)")
+    out.append("")
+    out.append("## What could not be determined")
+    out.append("")
+    out.append("Propagated mechanically from the theorem bundles "
+               "beneath this file (plus any the roll-up itself added) "
+               "- never laundered away by summarising:")
+    out.append("")
+    if cannot:
+        for c in cannot:
+            out.append("- " + c)
+    else:
+        out.append("Nothing was flagged as indeterminable at any "
+                   "level of this file.")
+    out.append("")
+    return "\n".join(out)
+
+
+def run_file_rollup(file_dir, cfg, file_rel, bundles, missing,
+                    mode=None, timeout_s=None):
+    """Roll one file's meaning up from its theorem bundles.
+
+    `bundles` is the roll-up's ONLY substantive input: one entry per
+    explained theorem, read back from that theorem's meaning.json on
+    disk. `missing` lists the file's theorems that have no bundle
+    ({"theorem", "status"}); each contributes a mechanical
+    cannot_determine entry - a missing bundle's content is
+    indeterminable by construction. Mode resolution and the
+    one-API-attempt-then-agent fallback mirror run_explainer. Writes
+    rollup.json always; writes file_meaning.md / file_meaning.json
+    only when a roll-up answered. The file meaning's
+    cannot_determine is computed HERE, in code, as the ordered union
+    of the bundles' lists, the missing-bundle entries, and the
+    roll-up's own additions - never left to the explainer alone.
+    Returns the roll-up record dict."""
+    ecfg = cfg.get("explainer") or {}
+    mode = mode or ecfg.get("mode", "api")
+    if timeout_s is None:
+        timeout_s = int(ecfg.get("agent_timeout", 600))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    attempts = []
+    resp = None
+    used_mode = None
+    order = ["agent"] if mode == "agent" else ["api", "agent"]
+    for m in order:
+        if m == "api":
+            raw, parsed, err = call_rollup_api(cfg, file_rel, bundles)
+            if err:
+                attempts.append({"mode": "api", "status": "unavailable",
+                                 "error": err})
+                continue
+            (file_dir / "rollup_raw.txt").write_text(raw or "")
+            if parsed is None:
+                attempts.append({"mode": "api", "status": "parse-error"})
+                continue
+            attempts.append({"mode": "api", "status": "answered"})
+            resp, used_mode = parsed, "api"
+            break
+        else:
+            raw, parsed, err, note = call_agent_rollup(
+                file_dir, file_rel, bundles, timeout_s)
+            if err:
+                attempts.append({"mode": "agent",
+                                 "status": "unavailable", "error": err})
+                continue
+            if parsed is None:
+                att = {"mode": "agent", "status": "parse-error"}
+                if note:
+                    att["detail"] = note
+                attempts.append(att)
+                continue
+            attempts.append({"mode": "agent", "status": "answered"})
+            resp, used_mode = parsed, "agent"
+            break
+    rrec = {"vcheck_record": RECORD_VERSION, "kind": "file_rollup",
+            "file": file_rel, "requested_mode": mode,
+            "attempts": attempts, "generated": stamp,
+            "note": ("Translation, not verification: this roll-up was "
+                     "produced from the file's theorem meaning bundles "
+                     "only; the roll-up explainer never saw the Lean "
+                     "source.")}
+    if resp is not None:
+        rrec["status"] = "answered"
+        rrec["mode"] = used_mode
+        if used_mode == "api":
+            rrec["provider"] = cfg["critic"]["provider"]
+            rrec["model"] = cfg["critic"]["model"]
+        from_bundles = []
+        for b in bundles:
+            for c in b.get("cannot_determine") or []:
+                if c not in from_bundles:
+                    from_bundles.append(c)
+        from_missing = []
+        for miss in missing:
+            entry = ("No meaning bundle exists for theorem %s "
+                     "(explainer %s); what it establishes could not "
+                     "be determined."
+                     % (miss["theorem"], miss["status"]))
+            if entry not in from_missing:
+                from_missing.append(entry)
+        cannot = list(from_bundles)
+        for c in from_missing + list(resp["cannot_determine"]):
+            if c not in cannot:
+                cannot.append(c)
+        bundle = {"vcheck_record": RECORD_VERSION,
+                  "kind": "file_meaning",
+                  "translation_not_verification": True,
+                  "file": file_rel,
+                  "generated": stamp,
+                  "explainer": {"mode": used_mode,
+                                "provider": rrec.get("provider"),
+                                "model": rrec.get("model")},
+                  "theorems_covered": [b["theorem"] for b in bundles],
+                  "theorems_missing": [m["theorem"] for m in missing],
+                  "sections": {
+                      "what_this_file_establishes":
+                          resp["what_this_file_establishes"],
+                      "how_the_pieces_chain":
+                          resp["how_the_pieces_chain"],
+                      "what_it_hands_on": resp["what_it_hands_on"],
+                      "new_questions": resp["new_questions"]},
+                  "for_other_ais": resp["for_other_ais"],
+                  "cannot_determine": cannot,
+                  "cannot_determine_provenance": {
+                      "from_theorem_bundles": from_bundles,
+                      "from_missing_bundles": from_missing,
+                      "added_by_rollup": list(resp["cannot_determine"])}}
+        write_json(file_dir / "file_meaning.json", bundle)
+        (file_dir / "file_meaning.md").write_text(
+            render_file_meaning_md(file_rel, resp, rrec, cannot))
+        rrec["files"] = ["file_meaning.md", "file_meaning.json"]
+        rrec["cannot_determine"] = cannot
+    else:
+        rrec["status"] = (attempts[-1]["status"] if attempts
+                          else "unavailable")
+        rrec["mode"] = None
+    write_json(file_dir / "rollup.json", rrec)
+    return rrec
+
+
+def _project_explain_folder(rel):
+    """Folder name for one file inside a project run's explain/ tree:
+    the relative path with the .lean suffix dropped and path
+    separators flattened, so same-named files in different folders
+    never collide."""
+    stem = rel[:-len(".lean")] if rel.endswith(".lean") else rel
+    return stem.replace("/", "__")
+
+
+def run_project_explain(run_dir, cfg, mode=None, timeout_s=None):
+    """The project explain phase (roadmap phase 2) over a completed
+    project run folder.
+
+    For every file whose project-check compile PASSED: run the
+    existing explainer once per inventoried theorem - the claim is
+    the theorem's qualified name plus its statement as written in
+    the source, the artifact is the file itself - writing each
+    bundle under explain/<file>/theorems/<theorem>/ in the project
+    run folder; then roll the file's meaning up from the bundles
+    that landed (run_file_rollup). Files that did not pass are NOT
+    explained; the skip is recorded as itself. Writes
+    project_explain.json with per-file and per-theorem statuses,
+    points project.json at it, and appends ONE ledger line
+    (event: project_explain). Per-theorem explainer failures follow
+    the explainer's own fallback rules and are recorded per theorem,
+    never silently. Returns a process exit code: 0 when the phase
+    ran and recorded everything (partial honesty included), 1 when
+    files were explainable but no theorem bundle landed at all."""
+    run_dir = Path(run_dir)
+    record = json.loads((run_dir / "project.json").read_text())
+    root = Path(record["path"])
+    ecfg = cfg.get("explainer") or {}
+    req_mode = mode or ecfg.get("mode", "api")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    explain_root = run_dir / "explain"
+    counts = {"files_explained": 0, "files_partial": 0,
+              "files_explain_failed": 0, "files_skipped_failed": 0,
+              "files_no_theorems": 0,
+              "theorems_answered": 0, "theorems_attempted": 0}
+    file_recs = []
+    for fentry in record["files"]:
+        rel = fentry["file"]
+        frec = {"file": rel, "compile": fentry["compile"],
+                "theorems": [], "rollup": None}
+        if fentry["compile"] != "pass":
+            frec["explain_status"] = "skipped-failed"
+            counts["files_skipped_failed"] += 1
+            file_recs.append(frec)
+            print("  [skipped-failed] %s (compile: %s)"
+                  % (rel, fentry["compile"]))
+            continue
+        if not fentry["theorems"]:
+            frec["explain_status"] = "no-theorems"
+            counts["files_no_theorems"] += 1
+            file_recs.append(frec)
+            print("  [no-theorems] %s" % rel)
+            continue
+        fpath = root / rel
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError as e:
+            frec["explain_status"] = "error"
+            frec["detail"] = "unreadable: %s" % e
+            counts["files_explain_failed"] += 1
+            file_recs.append(frec)
+            print("  [error] %s (unreadable)" % rel)
+            continue
+        statements = lean_theorem_statements(text)
+        fdir = explain_root / _project_explain_folder(rel)
+        theorems_dir = fdir / "theorems"
+        theorems_dir.mkdir(parents=True, exist_ok=True)
+        bundles = []
+        missing = []
+        for qname in fentry["theorems"]:
+            counts["theorems_attempted"] += 1
+            stmt = statements.get(qname)
+            claim = qname + (": " + stmt if stmt else "")
+            tdir = theorems_dir / qname.replace("/", "__")
+            tdir.mkdir(parents=True, exist_ok=True)
+            write_json(tdir / "verdict.json",
+                       {"vcheck_record": RECORD_VERSION,
+                        "claim": claim, "verdict": "PASS",
+                        "decided_by": ("project check: file compiled "
+                                       "(%s) in project run %s"
+                                       % (record["compile_mode"],
+                                          record["timestamp"])),
+                        "checks": {"project_compile": "pass",
+                                   "project_file": rel,
+                                   "scan_findings":
+                                       fentry.get("scan")},
+                        "expect_theorem": qname,
+                        "lean_axioms": None,
+                        "timestamp": record["timestamp"]})
+            (tdir / "submitted.lean").write_text(text)
+            erec = run_explainer(tdir, cfg, mode=mode,
+                                 timeout_s=timeout_s,
+                                 append_ledger=False)
+            trec = {"theorem": qname, "statement": stmt,
+                    "status": erec["status"],
+                    "mode": erec.get("mode"),
+                    "attempts": erec["attempts"],
+                    "bundle": ("meaning.json"
+                               if erec["status"] == "answered"
+                               else None)}
+            frec["theorems"].append(trec)
+            if erec["status"] == "answered":
+                counts["theorems_answered"] += 1
+                bundle = json.loads((tdir / "meaning.json").read_text())
+                bundles.append({
+                    "theorem": qname, "statement": stmt,
+                    "sections": bundle["sections"],
+                    "key_lines": bundle["key_lines"],
+                    "for_other_ais": bundle["for_other_ais"],
+                    "cannot_determine": bundle["cannot_determine"]})
+            else:
+                missing.append({"theorem": qname,
+                                "status": erec["status"]})
+            print("  [theorem %s] %s (%s)"
+                  % (erec["status"], qname, rel))
+        if bundles:
+            rrec = run_file_rollup(fdir, cfg, rel, bundles, missing,
+                                   mode=mode, timeout_s=timeout_s)
+            frec["rollup"] = {"status": rrec["status"],
+                              "mode": rrec.get("mode"),
+                              "attempts": rrec["attempts"]}
+            print("  [rollup %s] %s" % (rrec["status"], rel))
+        else:
+            frec["rollup"] = {"status": "skipped-no-bundles"}
+            print("  [rollup skipped-no-bundles] %s" % rel)
+        answered = sum(1 for t in frec["theorems"]
+                       if t["status"] == "answered")
+        if (answered == len(frec["theorems"])
+                and frec["rollup"]["status"] == "answered"):
+            frec["explain_status"] = "explained"
+            counts["files_explained"] += 1
+        elif answered:
+            frec["explain_status"] = "partial"
+            counts["files_partial"] += 1
+        else:
+            frec["explain_status"] = "explain-failed"
+            counts["files_explain_failed"] += 1
+        file_recs.append(frec)
+    erecord = {"vcheck_record": RECORD_VERSION,
+               "kind": "project_explain",
+               "run_dir": str(run_dir),
+               "project_timestamp": record["timestamp"],
+               "generated": stamp,
+               "requested_explainer_mode": req_mode,
+               "counts": counts, "files": file_recs}
+    write_json(run_dir / "project_explain.json", erecord)
+    record["explain"] = {"record": "project_explain.json",
+                          "generated": stamp, "counts": counts}
+    write_json(run_dir / "project.json", record)
+    with LEDGER.open("a") as f:
+        f.write(json.dumps({"vcheck_record": RECORD_VERSION,
+                            "ts": stamp, "event": "project_explain",
+                            "run_dir": str(run_dir),
+                            "project_ts": record["timestamp"],
+                            "counts": counts}) + "\n")
+    print("PROJECT EXPLAIN: %d explained, %d partial, %d failed, "
+          "%d skipped (check failed), %d with no theorems"
+          % (counts["files_explained"], counts["files_partial"],
+             counts["files_explain_failed"],
+             counts["files_skipped_failed"],
+             counts["files_no_theorems"]))
+    print("  theorems: %d answered of %d attempted"
+          % (counts["theorems_answered"], counts["theorems_attempted"]))
+    print("Run folder: %s" % run_dir)
+    explainable = (counts["files_explained"] + counts["files_partial"]
+                   + counts["files_explain_failed"])
+    if explainable and counts["theorems_answered"] == 0:
+        return 1
     return 0
 
 
@@ -1511,12 +2257,20 @@ def main():
     e.add_argument("--explainer-timeout", type=int, default=None,
                    help="agent explainer wait timeout in seconds (default: config explainer.agent_timeout, 600)")
     p = sub.add_parser("project")
-    p.add_argument("--path", required=True,
+    p.add_argument("--path", default=None,
                    help="repo (or project directory) to run the check leg over")
     p.add_argument("--max-files", type=int, default=None,
                    help="cap on files checked, in sorted order; recorded in project.json when it cuts the walk short")
     p.add_argument("--timeout", type=int, default=300,
                    help="per-file compile timeout in seconds (default 300)")
+    p.add_argument("--explain", action="store_true",
+                   help="after the check leg, run the phase-2 explain over the fresh run: one meaning bundle per theorem of every passing file, plus a file meaning rolled up from the bundles only")
+    p.add_argument("--explain-run", default=None,
+                   help="skip the check leg and run the explain phase over an existing project run (a path, or a run timestamp under runs/)")
+    p.add_argument("--explainer", choices=["api", "agent"], default=None,
+                   help="explainer mode for --explain / --explain-run: api (default; configured backend, falls back to agent when unavailable) or agent (file exchange in the run folder)")
+    p.add_argument("--explainer-timeout", type=int, default=None,
+                   help="agent explainer wait timeout in seconds, per theorem and per roll-up (default: config explainer.agent_timeout, 600)")
     args = ap.parse_args()
 
     if args.cmd == "explain":

@@ -68,15 +68,27 @@ on a model's say-so.
 
 ## Phases
 
-- **Phase 1 — project-mode check leg. In progress.** `vcheck project
+- **Phase 1 — project-mode check leg. Built.** `vcheck project
   --path <repo>` walks a repo's Lean files (`.lake/` excluded),
   records the sorry/admit/axiom scan and the theorem inventory per
   file, compiles each file in the project's own environment
   (`lake env lean` for a lake project), and writes one project
   record plus one ledger line per run.
-- **Phase 2 — per-theorem explain across a project. Planned.** The
-  explainer runs over every theorem in a project, and file meanings
-  are rolled up from the theorem bundles beneath them.
+- **Phase 2 — per-theorem explain across a project. Built.**
+  `vcheck project --path <repo> --explain` (or `--explain-run
+  <project-run>` to explain an existing project run without
+  re-checking) runs the explainer over every theorem of every file
+  that passed the check — one meaning bundle per theorem, the claim
+  being the theorem's qualified name plus its statement as written,
+  the artifact the file itself — and then rolls each file's meaning
+  up from its theorem bundles only: the roll-up explainer never
+  sees the Lean source, and the bundles' `cannot_determine` lists
+  propagate into the file meaning mechanically, as a union computed
+  in code (a theorem whose bundle is missing contributes its own
+  entry). Files that failed the check are not explained; the skip
+  is recorded as itself, as is every per-theorem explainer failure.
+  The phase writes `project_explain.json` in the project run
+  folder and one ledger line (`project_explain`) per run.
 - **Phase 3 — the tower and the assembly critic. Planned.** Project
   meaning rolled up from file meanings, uncertainty propagated
   upward by construction, and the assembly critic seated against
