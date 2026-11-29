@@ -49,6 +49,19 @@ Verdict rules:
   checks break the tie: a mechanical failure fails the claim, a
   mechanical pass (with no failure) passes it, and if no mechanical
   check ran the verdict is UNRESOLVED.
+
+Meaning layer (explain): a completed run can be EXPLAINED after the
+verdict - `vcheck.py explain --run <run-dir>`, or `check --explain`
+(runs automatically after a PASS). The explainer produces a meaning
+bundle (meaning.md for humans, meaning.json for other AIs) inside the
+run folder and registers it in the ledger as an attachment to the run.
+The explainer is a TRANSLATOR, not a checker: it never re-judges the
+verdict, and every bundle is labelled as a translation. It works in
+the critic's two modes - "api" (the configured backend) and "agent"
+(explainer_request.json / explainer_response.json file exchange in
+the run folder). If the API mode is unavailable (e.g. an HTTP 429
+quota wall), the failure is recorded and the explainer falls back to
+agent mode; it never retries in a loop.
 """
 import argparse
 import ast
@@ -83,7 +96,11 @@ DEFAULT_CONFIG = {
         "api_url": "https://api.moonshot.ai/v1/chat/completions",
         "api_key_path": "~/.config/vcheck/api.key",
         "temperature": None,
-    }
+    },
+    "explainer": {
+        "mode": "api",
+        "agent_timeout": 600,
+    },
 }
 
 CRITIC_SYSTEM = (
@@ -120,6 +137,8 @@ def load_config():
             user_cfg = json.loads(CONFIG_PATH.read_text())
             for k, v in (user_cfg.get("critic") or {}).items():
                 cfg["critic"][k] = v
+            for k, v in (user_cfg.get("explainer") or {}).items():
+                cfg["explainer"][k] = v
         except Exception:
             pass
     env_map = {"VCHECK_CRITIC_MODE": "mode",
@@ -131,6 +150,8 @@ def load_config():
     for env_name, key in env_map.items():
         if os.environ.get(env_name):
             cfg["critic"][key] = os.environ[env_name]
+    if os.environ.get("VCHECK_EXPLAINER_MODE"):
+        cfg["explainer"]["mode"] = os.environ["VCHECK_EXPLAINER_MODE"]
     return cfg
 
 
@@ -408,6 +429,43 @@ def lean_declares_theorem(text, name):
     return re.search(pat, text) is not None
 
 
+def lean_qualified_name(text, name):
+    """The fully-qualified name of the theorem declared as `name` in this
+    file: the namespace prefix in effect at its declaration, plus the name
+    as written. A theorem declared inside `namespace A.B` is really
+    `A.B.<name>` once the matching `end` has closed the namespace, so a
+    probe appended after the whole file must use the qualified form.
+    Falls back to `name` when no declaration is found."""
+    m = re.search(r"(?:theorem|lemma)\s+" + re.escape(name) + r"(?![\w.'])",
+                  text)
+    if m is None:
+        return name
+    stack = []  # namespace names in effect; None marks a `section`
+    for line in text[:m.start()].splitlines():
+        ns = re.match(r"\s*namespace\s+([\w.]+)", line)
+        if ns:
+            stack.append(ns.group(1))
+            continue
+        if re.match(r"\s*section\b", line):
+            stack.append(None)
+            continue
+        en = re.match(r"\s*end(?:\s+([\w.]+))?\s*(?:--.*)?$", line)
+        if en:
+            target = en.group(1)
+            if target is None:
+                if stack:
+                    stack.pop()
+            else:
+                while stack and stack[-1] != target:
+                    stack.pop()
+                if stack:
+                    stack.pop()
+    prefix = [entry for entry in stack if entry]
+    if not prefix:
+        return name
+    return ".".join(prefix) + "." + name
+
+
 def parse_axioms_output(text):
     """Parse `#print axioms` output: the axiom list, [] for 'no axioms',
     or None if the output cannot be parsed."""
@@ -490,6 +548,525 @@ def parse_critic_response(raw):
         return validate_critic_response(json.loads(raw[start:end + 1]))
     except Exception:
         return None
+
+
+EXPLAINER_SYSTEM = (
+    "You are the meaning layer of vcheck, a verification pipeline. A claim "
+    "has already been checked by executed tests and/or a Lean compilation, "
+    "and the verdict of record is settled. Your job is TRANSLATION, not "
+    "verification: explain what the result says and how its argument works, "
+    "for a non-specialist human reader and for other AIs that may build on "
+    "the result. You must not re-judge the verdict, strengthen it, or "
+    "soften it.\n"
+    "Answer with ONLY a JSON object, no other text, with exactly this shape:\n"
+    '{"what_was_proved": "<the theorem/result restated in plain words a '
+    'non-specialist can hold>",\n'
+    ' "the_whole_idea": "<the proof\'s actual argument walked end to end: '
+    'the strategy, where the proof does its real work, and why the steps '
+    'force the conclusion. Tell the mathematical story; do not list '
+    'tactics>",\n'
+    ' "key_lines": [{"lean": "<exact line(s) copied verbatim from the '
+    'artifact>", "meaning": "<what this line does in the argument>"}],\n'
+    ' "whats_new": "<any new lemma, technique, construction or equation '
+    'the proof introduces; if it is a known route applied cleanly, say '
+    'exactly that>",\n'
+    ' "what_it_means": "<consequences the result genuinely supports: what '
+    'it makes possible, what it closes off, where it connects>",\n'
+    ' "new_questions": ["<a follow-up question this result makes '
+    'askable>"],\n'
+    ' "for_other_ais": {"summary": "<one paragraph: a machine-readable '
+    'summary of the proof idea>", "techniques": ["<technique used>"], '
+    '"key_lemmas": [{"name": "<lemma name>", "statement": "<its statement '
+    'as in the artifact>", "role": "<its role in the argument>"}], '
+    '"dependencies": ["<what the proof relies on>"], '
+    '"reusable_pieces": ["<a piece another proof could reuse>"]},\n'
+    ' "cannot_determine": ["<an aspect that cannot be determined from '
+    'the artifact>"]}\n'
+    "HONESTY RULES (they override completeness):\n"
+    "- Quote key lines verbatim from the artifact you were given; never "
+    "reconstruct a line from memory.\n"
+    "- Never invent novelty: if nothing in the artifact is new, whats_new "
+    "says so plainly.\n"
+    "- Never assert a consequence the proof does not support.\n"
+    "- Where the proof's idea cannot be determined from the artifact, "
+    "write in that section a sentence beginning 'Cannot be determined "
+    "from the artifact:' explaining what is missing, and list the aspect "
+    "in cannot_determine. Never fill a gap with plausible prose."
+)
+
+EXPLAINER_RESPONSE_FORMAT = {
+    "what_was_proved": "<the theorem/result restated in plain words a non-specialist can hold>",
+    "the_whole_idea": "<the proof's actual argument walked end to end: strategy, where the real work happens, why the steps force the conclusion; the mathematical story, not a tactic list>",
+    "key_lines": [{"lean": "<exact line(s) copied verbatim from the artifact>",
+                   "meaning": "<what this line does in the argument>"}],
+    "whats_new": "<new lemma/technique/construction/equation the proof introduces, or a plain statement that it is a known route applied cleanly>",
+    "what_it_means": "<consequences the result genuinely supports>",
+    "new_questions": ["<a follow-up question this result makes askable>"],
+    "for_other_ais": {
+        "summary": "<one paragraph: machine-readable summary of the proof idea>",
+        "techniques": ["<technique used>"],
+        "key_lemmas": [{"name": "<lemma name>",
+                        "statement": "<its statement as in the artifact>",
+                        "role": "<its role in the argument>"}],
+        "dependencies": ["<what the proof relies on>"],
+        "reusable_pieces": ["<a piece another proof could reuse>"],
+    },
+    "cannot_determine": ["<an aspect that cannot be determined from the artifact>"],
+}
+
+
+def explainer_payload(run_dir):
+    """Assemble what the explainer sees from a completed run folder: the
+    verdict record (claim, verdict, checks) and the submitted artifacts."""
+    vrec = json.loads((run_dir / "verdict.json").read_text())
+    code_path = run_dir / "submitted_code.py"
+    lean_path = run_dir / "submitted.lean"
+    return {
+        "claim": vrec.get("claim"),
+        "verdict": vrec.get("verdict"),
+        "decided_by": vrec.get("decided_by"),
+        "checks": vrec.get("checks"),
+        "expect_theorem": vrec.get("expect_theorem"),
+        "lean_axioms": vrec.get("lean_axioms"),
+        "run_timestamp": vrec.get("timestamp"),
+        "code_text": code_path.read_text() if code_path.exists() else None,
+        "lean_text": lean_path.read_text() if lean_path.exists() else None,
+    }
+
+
+def explainer_user_message(payload):
+    """The API-mode user message: the run of record, then the artifacts."""
+    user = "CLAIM:\n" + (payload["claim"] or "") + "\n"
+    user += ("\nVERDICT OF RECORD: %s (decided by: %s)\n"
+             % (payload["verdict"], payload["decided_by"]))
+    user += "CHECKS: %s\n" % json.dumps(payload["checks"])
+    if payload.get("expect_theorem"):
+        user += ("THEOREM BOUND BY THE FORMAL CHECK: %s\n"
+                 % payload["expect_theorem"])
+    if payload.get("lean_axioms") is not None:
+        user += ("AXIOMS THE THEOREM RESTS ON: %s\n"
+                 % (", ".join(payload["lean_axioms"]) or "none"))
+    if payload.get("code_text"):
+        user += "\nSUBMITTED CODE:\n" + payload["code_text"] + "\n"
+    if payload.get("lean_text"):
+        user += "\nSUBMITTED LEAN:\n" + payload["lean_text"] + "\n"
+    return user
+
+
+def validate_explainer_response(obj):
+    """Shape-check an explainer response (either mode). Returns a
+    normalised dict, or None if the shape is wrong. The prose sections
+    must be present as strings - an explainer that cannot ground a
+    section writes the 'Cannot be determined from the artifact:'
+    sentence there instead of omitting it."""
+    if not isinstance(obj, dict):
+        return None
+
+    def req_str(key):
+        v = obj.get(key)
+        return v if isinstance(v, str) else None
+
+    def str_list(v):
+        if isinstance(v, list) and all(isinstance(x, str) for x in v):
+            return list(v)
+        return None
+
+    what = req_str("what_was_proved")
+    idea = req_str("the_whole_idea")
+    new = req_str("whats_new")
+    means = req_str("what_it_means")
+    if None in (what, idea, new, means):
+        return None
+    questions = str_list(obj.get("new_questions"))
+    if questions is None:
+        return None
+    raw_lines = obj.get("key_lines")
+    if not isinstance(raw_lines, list):
+        return None
+    key_lines = []
+    for item in raw_lines:
+        if not isinstance(item, dict):
+            return None
+        lean, meaning = item.get("lean"), item.get("meaning")
+        if not isinstance(lean, str) or not isinstance(meaning, str):
+            return None
+        key_lines.append({"lean": lean, "meaning": meaning})
+    foa = obj.get("for_other_ais")
+    if not isinstance(foa, dict):
+        return None
+    summary = foa.get("summary")
+    if not isinstance(summary, str):
+        return None
+    techniques = str_list(foa.get("techniques"))
+    deps = str_list(foa.get("dependencies"))
+    reuse = str_list(foa.get("reusable_pieces"))
+    if None in (techniques, deps, reuse):
+        return None
+    raw_lemmas = foa.get("key_lemmas")
+    if not isinstance(raw_lemmas, list):
+        return None
+    key_lemmas = []
+    for item in raw_lemmas:
+        if not isinstance(item, dict):
+            return None
+        name, stmt = item.get("name"), item.get("statement")
+        if not isinstance(name, str) or not isinstance(stmt, str):
+            return None
+        role = item.get("role")
+        key_lemmas.append({"name": name, "statement": stmt,
+                           "role": role if isinstance(role, str) else ""})
+    cannot = str_list(obj.get("cannot_determine", []))
+    if cannot is None:
+        return None
+    return {"what_was_proved": what, "the_whole_idea": idea,
+            "whats_new": new, "what_it_means": means,
+            "new_questions": questions, "key_lines": key_lines,
+            "for_other_ais": {"summary": summary,
+                              "techniques": techniques,
+                              "key_lemmas": key_lemmas,
+                              "dependencies": deps,
+                              "reusable_pieces": reuse},
+            "cannot_determine": cannot}
+
+
+def parse_explainer_response(raw):
+    """Parse and shape-validate an explainer response body; dict or None."""
+    if raw is None:
+        return None
+    try:
+        return validate_explainer_response(json.loads(raw))
+    except Exception:
+        pass
+    try:
+        start, end = raw.index("{"), raw.rindex("}")
+        return validate_explainer_response(json.loads(raw[start:end + 1]))
+    except Exception:
+        return None
+
+
+def call_explainer_api(cfg, payload):
+    """One explainer call against the configured backend (the same route
+    the critic uses). Returns (raw_text, parsed_dict_or_None,
+    error_or_None). Exactly one attempt - a quota wall (HTTP 429) is
+    recorded by the caller, never retried in a loop. The key is read at
+    runtime and never written to any file or log."""
+    ccfg = cfg["critic"]
+    key = Path(ccfg["api_key_path"]).expanduser().read_text().strip()
+    body = {"model": ccfg["model"],
+            "messages": [{"role": "system", "content": EXPLAINER_SYSTEM},
+                         {"role": "user",
+                          "content": explainer_user_message(payload)}]}
+    if ccfg.get("temperature") is not None:
+        body["temperature"] = ccfg["temperature"]
+    req = urllib.request.Request(ccfg["api_url"],
+                                 data=json.dumps(body).encode(),
+                                 method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return None, None, "HTTP %d" % e.code
+    except Exception as e:  # network etc.
+        return None, None, "%s: %s" % (type(e).__name__, e)
+    raw = data["choices"][0]["message"]["content"]
+    return raw, parse_explainer_response(raw), None
+
+
+def call_agent_explainer(run_dir, payload, timeout_s):
+    """Agent explainer: file exchange inside the run folder, mirroring
+    the agent critic. Writes explainer_request.json (the run of record,
+    the artifacts, the exact explainer instructions and the required
+    response shape), then polls for explainer_response.json until
+    timeout_s elapse. Same return contract as call_agent_critic:
+    (raw, parsed, error, note). On timeout the error is set, so the
+    explainer is recorded as unavailable - vcheck never hangs."""
+    request = {
+        "vcheck_record": RECORD_VERSION,
+        "explainer_mode": "agent",
+        "claim": payload["claim"],
+        "verdict": payload["verdict"],
+        "decided_by": payload["decided_by"],
+        "checks": payload["checks"],
+        "expect_theorem": payload["expect_theorem"],
+        "lean_axioms": payload["lean_axioms"],
+        "supporting_code": payload["code_text"],
+        "lean_source": payload["lean_text"],
+        "instructions": EXPLAINER_SYSTEM,
+        "response_format": EXPLAINER_RESPONSE_FORMAT,
+        "respond_with": ("Write your answer as ONE JSON object with exactly "
+                         "the response_format shape to a file named "
+                         "explainer_response.json in this same folder."),
+    }
+    req_path = run_dir / "explainer_request.json"
+    write_json(req_path, request)
+    resp_path = run_dir / "explainer_response.json"
+    print("AGENT EXPLAINER: request written to %s" % req_path, flush=True)
+    print("AGENT EXPLAINER: waiting up to %ds for %s" % (timeout_s, resp_path),
+          flush=True)
+    deadline = time.time() + timeout_s
+    while True:
+        if resp_path.exists():
+            raw = resp_path.read_text()
+            parsed = parse_explainer_response(raw)
+            if parsed is not None:
+                return raw, parsed, None, None
+            # The file may still be mid-write; retry briefly before
+            # declaring the response invalid.
+            for _ in range(5):
+                time.sleep(1)
+                raw = resp_path.read_text()
+                parsed = parse_explainer_response(raw)
+                if parsed is not None:
+                    return raw, parsed, None, None
+            return raw, None, None, ("explainer_response.json failed shape "
+                                     "validation")
+        if time.time() >= deadline:
+            return (None, None,
+                    "agent explainer: no response within %ds" % timeout_s,
+                    None)
+        time.sleep(2)
+
+
+def render_meaning_md(payload, resp, erec):
+    """Render meaning.md from a validated explainer response. The
+    translation-not-verification label is part of the template, so
+    every bundle carries it regardless of who explained."""
+    if erec.get("mode") == "api":
+        who = "api mode (%s / %s)" % (erec.get("provider"),
+                                      erec.get("model"))
+    else:
+        who = "agent mode (file exchange)"
+    out = []
+    out.append("# Meaning — " + (payload["claim"] or ""))
+    out.append("")
+    out.append("> **Translation, not verification.** This bundle explains "
+               "what the checked artifact says and how its argument works. "
+               "It was produced by vcheck's explainer (" + who + ") after "
+               "the verdict, and it is not itself a check. The verdict of "
+               "record is **" + str(payload["verdict"]) + "** (decided "
+               "by: " + str(payload["decided_by"]) + "), reached only by "
+               "vcheck's executed checks. Nothing in this bundle adds to "
+               "or changes that verdict.")
+    out.append("")
+    out.append("## What was proved")
+    out.append("")
+    out.append(resp["what_was_proved"])
+    out.append("")
+    out.append("## The whole idea")
+    out.append("")
+    out.append(resp["the_whole_idea"])
+    if resp["key_lines"]:
+        out.append("")
+        out.append("### The lines where it happens")
+        for kl in resp["key_lines"]:
+            out.append("")
+            out.append("```lean")
+            out.append(kl["lean"])
+            out.append("```")
+            out.append(kl["meaning"])
+    out.append("")
+    out.append("## What's new")
+    out.append("")
+    out.append(resp["whats_new"])
+    out.append("")
+    out.append("## What it means")
+    out.append("")
+    out.append(resp["what_it_means"])
+    out.append("")
+    out.append("## New questions it opens")
+    out.append("")
+    if resp["new_questions"]:
+        for q in resp["new_questions"]:
+            out.append("- " + q)
+    else:
+        out.append("(The explainer recorded none.)")
+    foa = resp["for_other_ais"]
+    out.append("")
+    out.append("## For other AIs")
+    out.append("")
+    out.append("**Summary.** " + foa["summary"])
+    out.append("")
+    out.append("**Techniques**")
+    out.append("")
+    if foa["techniques"]:
+        for t in foa["techniques"]:
+            out.append("- " + t)
+    else:
+        out.append("- (none recorded)")
+    out.append("")
+    out.append("**Key lemmas**")
+    out.append("")
+    if foa["key_lemmas"]:
+        for lem in foa["key_lemmas"]:
+            line = "- `" + lem["name"] + "` — " + lem["statement"]
+            if lem["role"]:
+                line += " (" + lem["role"] + ")"
+            out.append(line)
+    else:
+        out.append("- (none recorded)")
+    out.append("")
+    out.append("**Dependencies**")
+    out.append("")
+    if foa["dependencies"]:
+        for d in foa["dependencies"]:
+            out.append("- " + d)
+    else:
+        out.append("- (none recorded)")
+    out.append("")
+    out.append("**Reusable pieces**")
+    out.append("")
+    if foa["reusable_pieces"]:
+        for r in foa["reusable_pieces"]:
+            out.append("- " + r)
+    else:
+        out.append("- (none recorded)")
+    out.append("")
+    out.append("## What could not be determined")
+    out.append("")
+    if resp["cannot_determine"]:
+        for c in resp["cannot_determine"]:
+            out.append("- " + c)
+    else:
+        out.append("The explainer flagged nothing as indeterminable from "
+                   "the artifact.")
+    out.append("")
+    return "\n".join(out)
+
+
+def run_explainer(run_dir, cfg, mode=None, timeout_s=None):
+    """Explain one completed run and attach the meaning bundle to it.
+
+    Mode resolution mirrors the critic: --explainer / config
+    explainer.mode / env VCHECK_EXPLAINER_MODE, default "api". In api
+    mode exactly one API attempt is made; if it is unavailable (e.g.
+    HTTP 429) or unparseable, the attempt is recorded and the explainer
+    falls back to agent mode. Writes explainer.json always; writes
+    meaning.md / meaning.json only when an explainer answered. Appends
+    one ledger line registering the bundle as an attachment to the run
+    (a line with "event": "explain" and no "verdict" key, so verdict
+    semantics are untouched). Returns the explainer record dict."""
+    payload = explainer_payload(run_dir)
+    ecfg = cfg.get("explainer") or {}
+    mode = mode or ecfg.get("mode", "api")
+    if timeout_s is None:
+        timeout_s = int(ecfg.get("agent_timeout", 600))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    attempts = []
+    resp = None
+    used_mode = None
+    order = ["agent"] if mode == "agent" else ["api", "agent"]
+    for m in order:
+        if m == "api":
+            raw, parsed, err = call_explainer_api(cfg, payload)
+            if err:
+                attempts.append({"mode": "api", "status": "unavailable",
+                                 "error": err})
+                continue
+            (run_dir / "explainer_raw.txt").write_text(raw or "")
+            if parsed is None:
+                attempts.append({"mode": "api", "status": "parse-error"})
+                continue
+            attempts.append({"mode": "api", "status": "answered"})
+            resp, used_mode = parsed, "api"
+            break
+        else:
+            raw, parsed, err, note = call_agent_explainer(
+                run_dir, payload, timeout_s)
+            if err:
+                attempts.append({"mode": "agent", "status": "unavailable",
+                                 "error": err})
+                continue
+            if parsed is None:
+                att = {"mode": "agent", "status": "parse-error"}
+                if note:
+                    att["detail"] = note
+                attempts.append(att)
+                continue
+            attempts.append({"mode": "agent", "status": "answered"})
+            resp, used_mode = parsed, "agent"
+            break
+    erec = {"vcheck_record": RECORD_VERSION, "kind": "explainer",
+            "run_dir": str(run_dir),
+            "run_timestamp": payload["run_timestamp"],
+            "requested_mode": mode, "attempts": attempts,
+            "generated": stamp,
+            "note": ("Translation, not verification: this record and the "
+                     "meaning bundle explain the checked artifact; the "
+                     "verdict of record comes only from the checks.")}
+    if resp is not None:
+        erec["status"] = "answered"
+        erec["mode"] = used_mode
+        if used_mode == "api":
+            erec["provider"] = cfg["critic"]["provider"]
+            erec["model"] = cfg["critic"]["model"]
+        bundle = {"vcheck_record": RECORD_VERSION, "kind": "meaning",
+                  "translation_not_verification": True,
+                  "run_dir": str(run_dir),
+                  "run_timestamp": payload["run_timestamp"],
+                  "claim": payload["claim"],
+                  "verdict": payload["verdict"],
+                  "decided_by": payload["decided_by"],
+                  "explainer": {"mode": used_mode,
+                                "provider": erec.get("provider"),
+                                "model": erec.get("model")},
+                  "generated": stamp,
+                  "sections": {
+                      "what_was_proved": resp["what_was_proved"],
+                      "the_whole_idea": resp["the_whole_idea"],
+                      "whats_new": resp["whats_new"],
+                      "what_it_means": resp["what_it_means"],
+                      "new_questions": resp["new_questions"]},
+                  "key_lines": resp["key_lines"],
+                  "for_other_ais": resp["for_other_ais"],
+                  "cannot_determine": resp["cannot_determine"]}
+        write_json(run_dir / "meaning.json", bundle)
+        (run_dir / "meaning.md").write_text(
+            render_meaning_md(payload, resp, erec))
+        erec["files"] = ["meaning.md", "meaning.json"]
+    else:
+        erec["status"] = (attempts[-1]["status"] if attempts
+                          else "unavailable")
+        erec["mode"] = None
+    write_json(run_dir / "explainer.json", erec)
+    entry = {"vcheck_record": RECORD_VERSION, "ts": stamp,
+             "event": "explain", "run_ts": payload["run_timestamp"],
+             "run_dir": str(run_dir), "run_verdict": payload["verdict"],
+             "explainer_mode": used_mode or mode,
+             "explainer_status": erec["status"],
+             "claim": (payload["claim"] or "")[:200]}
+    if resp is not None:
+        entry["meaning_files"] = ["meaning.md", "meaning.json"]
+    with LEDGER.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+    return erec
+
+
+def cmd_explain(args):
+    """The `explain` subcommand: attach a meaning bundle to a completed
+    run folder (a path, or a run timestamp under runs/)."""
+    cfg = load_config()
+    run_dir = Path(args.run)
+    if not run_dir.exists():
+        run_dir = RUNS / args.run
+    if not (run_dir / "verdict.json").exists():
+        print("explain: no completed run found at %s (verdict.json "
+              "missing)" % run_dir, file=sys.stderr)
+        return 2
+    rec = run_explainer(run_dir, cfg, mode=args.explainer,
+                        timeout_s=args.explainer_timeout)
+    if rec["status"] == "answered":
+        print("EXPLAINER: answered (mode: %s)" % rec["mode"])
+        print("Meaning bundle: %s" % (run_dir / "meaning.md"))
+        print("                %s" % (run_dir / "meaning.json"))
+        return 0
+    last = rec["attempts"][-1] if rec["attempts"] else {}
+    print("EXPLAINER: %s (%s)"
+          % (rec["status"],
+             last.get("error") or last.get("detail") or "no detail"))
+    print("No meaning bundle written; the run's verdict is unchanged.")
+    return 1
 
 
 def call_agent_critic(run_dir, claim, code_text, timeout_s, stem="critic",
@@ -692,7 +1269,23 @@ def main():
                    help="critic 2 mode (default: config critic.mode2, else critic 1's mode)")
     c.add_argument("--critic-timeout", type=int, default=None,
                    help="agent critic wait timeout in seconds (default: config critic.agent_timeout, 600)")
+    c.add_argument("--explain", action="store_true",
+                   help="after a PASS, run the explainer and attach a meaning bundle (meaning.md / meaning.json) to the run")
+    c.add_argument("--explainer", choices=["api", "agent"], default=None,
+                   help="explainer mode: api (default; configured backend, falls back to agent when unavailable) or agent (file exchange in the run folder)")
+    c.add_argument("--explainer-timeout", type=int, default=None,
+                   help="agent explainer wait timeout in seconds (default: config explainer.agent_timeout, 600)")
+    e = sub.add_parser("explain")
+    e.add_argument("--run", required=True,
+                   help="completed run folder to explain (a path, or a run timestamp under runs/)")
+    e.add_argument("--explainer", choices=["api", "agent"], default=None,
+                   help="explainer mode: api (default; configured backend, falls back to agent when unavailable) or agent (file exchange in the run folder)")
+    e.add_argument("--explainer-timeout", type=int, default=None,
+                   help="agent explainer wait timeout in seconds (default: config explainer.agent_timeout, 600)")
     args = ap.parse_args()
+
+    if args.cmd == "explain":
+        return cmd_explain(args)
 
     cfg = load_config()
     RUNS.mkdir(parents=True, exist_ok=True)
@@ -829,9 +1422,16 @@ def main():
                 if args.expect_theorem:
                     # Axiom probe: same source + `#print axioms NAME`,
                     # compiled in the same environment. The theorem may
-                    # only rest on Lean's standard axioms (or none).
-                    probe_src = (lean_text.rstrip("\n") + "\n#print axioms %s\n"
-                                 % args.expect_theorem)
+                    # only rest on Lean's standard axioms (or none). The
+                    # probe sits after the file's final `end`, so NAME
+                    # must be the fully-qualified name resolved from the
+                    # file itself: a theorem declared inside a namespace
+                    # is not reachable by its short name there.
+                    qualified = lean_qualified_name(lean_text,
+                                                    args.expect_theorem)
+                    lean_info["qualified_name"] = qualified
+                    probe_src = (lean_text.rstrip("\n")
+                                 + "\n#print axioms %s\n" % qualified)
                     p = run_lean(probe_src, run_dir, "axioms_probe.lean", env)
                     (run_dir / "axioms_probe_stdout.txt").write_text(p["stdout"])
                     (run_dir / "axioms_probe_stderr.txt").write_text(p["stderr"])
@@ -943,6 +1543,20 @@ def main():
     for k, v in results.items():
         print("  %-12s %s" % (k + ":", v))
     print("Run folder: %s" % run_dir)
+    if args.explain:
+        if verdict == "PASS":
+            erec = run_explainer(run_dir, cfg, mode=args.explainer,
+                                 timeout_s=args.explainer_timeout)
+            if erec["status"] == "answered":
+                print("EXPLAINER: answered (mode: %s) - meaning bundle "
+                      "written (meaning.md, meaning.json)" % erec["mode"])
+            else:
+                print("EXPLAINER: %s - no meaning bundle written; the "
+                      "verdict stands on the checks alone"
+                      % erec["status"])
+        else:
+            print("EXPLAINER: skipped - --explain runs after a PASS "
+                  "(verdict: %s)" % verdict)
     return 0
 
 

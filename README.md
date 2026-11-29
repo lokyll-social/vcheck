@@ -147,6 +147,43 @@ submission it never actually examined.
 - **UNRESOLVED** — two critics disagreed and no mechanical check could
   break the tie.
 
+## Meaning layer (explain)
+A verdict says a result is correct; it does not say what the result
+*means*. The explain step closes that loop. `vcheck.py explain
+--run <run-dir>` (a path, or a run timestamp under `runs/`) takes a
+completed run and attaches a **meaning bundle** to it: `meaning.md`
+for humans and `meaning.json` for other AIs, written into the run
+folder, recorded in `explainer.json`, and registered in
+`ledger.jsonl` as an attachment line (`"event": "explain"` — verdict
+lines and verdict semantics are untouched). `check --explain` runs
+it automatically after a PASS.
+
+The bundle is a **translation, not a verification** — it is labelled
+as such, and the verdict of record comes only from the executed
+checks. Its sections: what was proved (plain words), the whole idea
+(the proof's actual argument end to end, anchored to quoted key
+lines), what's new (or a plain statement that the route is known —
+novelty is never invented), what it means (only consequences the
+proof supports), new questions it opens, and a "for other AIs"
+section (proof-idea summary, techniques, key lemmas with statements,
+dependencies, reusable pieces). Where the proof's idea cannot be
+determined from the artifact, the explainer must say so in that
+section ("Cannot be determined from the artifact: ...") and list the
+aspect under `cannot_determine` instead of filling the gap with
+plausible prose.
+
+The explainer has the critic's two modes (`--explainer api|agent`;
+config `explainer.mode`, env `VCHECK_EXPLAINER_MODE`): api calls
+the configured backend (the same route as the critic); agent writes
+`explainer_request.json` into the run folder and waits for
+`explainer_response.json` there (timeout: `--explainer-timeout`,
+config `explainer.agent_timeout`, default 600). In api mode exactly
+one attempt is made: if the backend is unavailable (e.g. an HTTP 429
+quota wall) or its answer is unparseable, the attempt is recorded in
+`explainer.json` and the explainer falls back to agent mode — it
+never retries in a loop. If no explainer answers, the outcome is
+recorded honestly as unavailable and no bundle is written.
+
 ## Honest limits
 
 - Rerun checks that submitted code executes cleanly; the semantic
