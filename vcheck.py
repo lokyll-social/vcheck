@@ -87,8 +87,31 @@ mechanically, as a union computed in code, never as the
 explainer's choice. Files that failed the check are not explained;
 their skip is recorded as itself. The phase writes
 project_explain.json in the project run folder, points project.json
-at it, and appends one ledger line (event: project_explain). See
-ROADMAP.md for phase 3 (the tower, the assembly critic).
+at it, and appends one ledger line (event: project_explain).
+
+Project tower (roadmap phase 3): the explain phase continues up.
+Files are grouped by area (the first path component under the
+project root; root files are the "(root)" area); each area's
+meaning is rolled up from its file meanings only, and the project
+meaning from the area meanings only - no level ever sees beneath
+its child level, and cannot_determine propagates upward as a
+code-computed union at every level, with a mechanical entry for
+every child that has no bundle. An area with no file meaning is
+recorded skipped, never silently absent. Every roll-up - file,
+area, project - is then attacked by the ASSEMBLY CRITIC, a chair
+whose only job is overclaiming: its objections must cite the
+roll-up and a child bundle verbatim, and a mechanical gate
+confirms the citations in code before an objection counts. A
+roll-up with a confirmed objection is recorded FLAGGED in the
+parent record, never silently believed; a roll-up the critic
+clears is recorded passed - "assembly: no overclaim found", the
+outcome of the check that ran, not a proof of perfection. The
+tower step writes its results into project_explain.json and
+appends one ledger line (event: project_tower). Known limit,
+stated in ROADMAP.md: a roll-up takes its child bundles as a
+single request, so a very large child level can outgrow one
+request; the input size is recorded with every roll-up, and
+chunked sub-roll-ups are future work.
 """
 import argparse
 import ast
@@ -1391,10 +1414,11 @@ def cmd_project(args):
     (event: project_check). A --max-files cap is recorded in
     project.json when it cuts the walk short - never silently.
 
-    With --explain, the phase-2 explain runs over the fresh run (see
-    run_project_explain). With --explain-run <run>, the check leg is
-    skipped and the explain phase runs over that existing project
-    run instead."""
+    With --explain, the explain phase (phases 2 and 3: per-theorem
+    bundles, file roll-ups, the area/project tower, the assembly
+    critic) runs over the fresh run (see run_project_explain). With
+    --explain-run <run>, the check leg is skipped and the explain
+    phase runs over that existing project run instead."""
     if getattr(args, "explain_run", None):
         run_dir = Path(args.explain_run).expanduser()
         if not run_dir.exists():
@@ -1406,7 +1430,8 @@ def cmd_project(args):
         cfg = load_config()
         return run_project_explain(run_dir.resolve(), cfg,
                                    mode=args.explainer,
-                                   timeout_s=args.explainer_timeout)
+                                   timeout_s=args.explainer_timeout,
+                                   assembly_mode=args.assembly)
     if not args.path:
         print("project: --path is required unless --explain-run is "
               "given", file=sys.stderr)
@@ -1517,7 +1542,8 @@ def cmd_project(args):
     if args.explain:
         cfg = load_config()
         return run_project_explain(run_dir, cfg, mode=args.explainer,
-                                   timeout_s=args.explainer_timeout)
+                                   timeout_s=args.explainer_timeout,
+                                   assembly_mode=args.assembly)
     return 0
 
 
@@ -2048,6 +2074,1184 @@ def run_file_rollup(file_dir, cfg, file_rel, bundles, missing,
     return rrec
 
 
+# ---------------------------------------------------------------------
+# Project tower (roadmap phase 3): area + project roll-ups - the
+# tower's top - and the assembly critic, a chair that attacks a
+# roll-up for overclaiming against the bundles beneath it.
+# ---------------------------------------------------------------------
+
+def _area_of(rel):
+    """The area of a project file: the first component of its path
+    relative to the project root. Files at the root itself form the
+    "(root)" area."""
+    parts = rel.split("/")
+    return parts[0] if len(parts) > 1 else "(root)"
+
+
+def _area_folder(area):
+    """Folder name for one area inside a project run's explain/areas/
+    tree. Area names are single path components by construction; the
+    "(root)" area gets a folder name that cannot collide with a real
+    component."""
+    if area == "(root)":
+        return "_root_"
+    return area.replace("/", "__")
+
+
+AREA_ROLLUP_SYSTEM = (
+    "You are the meaning layer of vcheck, a verification pipeline, "
+    "working at the area level of its meaning tower. An area - one "
+    "top-level folder of a Lean project, or the project root's own "
+    "files - has already been checked file by file, and every file "
+    "that could be explained already has a file meaning rolled up "
+    "from its theorem bundles. Your job is TRANSLATION, not "
+    "verification: roll the area's meaning up from the file meanings "
+    "beneath it, for a non-specialist human reader and for other AIs "
+    "that may build on the area.\n"
+    "You are given ONLY the area's file meanings. You do not have "
+    "the theorem bundles or the Lean source, and you must not "
+    "reconstruct, guess, or invent any of it. Everything you say "
+    "must be supported by the file meanings you were given. Where "
+    "they do not settle something, say so in the relevant section "
+    "and list the aspect in cannot_determine.\n"
+    "Answer with ONLY a JSON object, no other text, with exactly "
+    "this shape:\n"
+    '{"what_this_area_establishes": "<what the area, as a whole, '
+    'establishes - the headline results and the supporting results, '
+    'in plain words>",\n'
+    ' "how_the_pieces_chain": "<how the files fit together: which '
+    'files feed which, where the area\'s weight sits, what the '
+    'payoff files are and how the pieces assemble. Only chains the '
+    'file meanings support>",\n'
+    ' "what_it_hands_on": "<what the rest of the project can now '
+    'use because this area exists: the results, constructions and '
+    'techniques it makes available>",\n'
+    ' "new_questions": ["<a follow-up question this area makes '
+    'askable>"],\n'
+    ' "for_other_ais": {"summary": "<one paragraph: a '
+    'machine-readable summary of the area\'s role and contents>", '
+    '"key_files": [{"name": "<file path>", "role": "<its role in '
+    'the area>"}], "dependencies": [{"file": "<file path>", '
+    '"depends_on": ["<file it builds on>"]}]},\n'
+    ' "cannot_determine": ["<an aspect the file meanings do not '
+    'settle - your own additions only; the file meanings\' own '
+    'cannot_determine lists are propagated by the pipeline, not by '
+    'you>"]}\n'
+    "HONESTY RULES (they override completeness):\n"
+    "- Never assert a dependency between files that the file "
+    "meanings do not support.\n"
+    "- Never claim for the area anything a file meaning lists under "
+    "its cannot_determine.\n"
+    "- Never invent a role for the area in the larger project beyond "
+    "what the file meanings state; if they do not say how the area "
+    "is used elsewhere, that belongs in cannot_determine."
+)
+
+AREA_ROLLUP_RESPONSE_FORMAT = {
+    "what_this_area_establishes": "<what the area, as a whole, establishes, in plain words>",
+    "how_the_pieces_chain": "<which files feed which; where the weight sits; how the pieces assemble>",
+    "what_it_hands_on": "<what the rest of the project can now use because this area exists>",
+    "new_questions": ["<a follow-up question this area makes askable>"],
+    "for_other_ais": {
+        "summary": "<one paragraph: machine-readable summary of the area's role and contents>",
+        "key_files": [{"name": "<file path>",
+                       "role": "<its role in the area>"}],
+        "dependencies": [{"file": "<file path>",
+                          "depends_on": ["<file it builds on>"]}],
+    },
+    "cannot_determine": ["<an aspect the file meanings do not settle - roll-up's own additions only>"],
+}
+
+PROJECT_ROLLUP_SYSTEM = (
+    "You are the meaning layer of vcheck, a verification pipeline, "
+    "working at the top of its meaning tower. The project has "
+    "already been checked file by file, explained theorem by "
+    "theorem and file by file, and each of its areas already has an "
+    "area meaning rolled up from its file meanings. Your job is "
+    "TRANSLATION, not verification: roll the project's meaning up "
+    "from the area meanings beneath it, for a non-specialist human "
+    "reader and for other AIs that may build on the project.\n"
+    "You are given ONLY the project's area meanings. You do not "
+    "have the file meanings, the theorem bundles, or the Lean "
+    "source, and you must not reconstruct, guess, or invent any of "
+    "it. Everything you say must be supported by the area meanings "
+    "you were given. Where they do not settle something, say so in "
+    "the relevant section and list the aspect in "
+    "cannot_determine.\n"
+    "Answer with ONLY a JSON object, no other text, with exactly "
+    "this shape:\n"
+    '{"what_this_project_establishes": "<what the project, as a '
+    'whole, establishes - the headline results and how the areas '
+    'divide the work, in plain words>",\n'
+    ' "how_the_pieces_chain": "<how the areas fit together: which '
+    'areas feed which, where the project\'s weight sits, how the '
+    'pieces assemble toward the project\'s goal. Only chains the '
+    'area meanings support>",\n'
+    ' "what_it_hands_on": "<what someone outside the project can '
+    'now use because it exists: the results, constructions and '
+    'techniques it makes available>",\n'
+    ' "new_questions": ["<a follow-up question this project makes '
+    'askable>"],\n'
+    ' "for_other_ais": {"summary": "<one paragraph: a '
+    'machine-readable summary of the project\'s state and contents>", '
+    '"key_areas": [{"name": "<area name>", "role": "<its role in '
+    'the project>"}], "dependencies": [{"area": "<area name>", '
+    '"depends_on": ["<area it builds on>"]}]},\n'
+    ' "cannot_determine": ["<an aspect the area meanings do not '
+    'settle - your own additions only; the area meanings\' own '
+    'cannot_determine lists are propagated by the pipeline, not by '
+    'you>"]}\n'
+    "HONESTY RULES (they override completeness):\n"
+    "- Never assert a dependency between areas that the area "
+    "meanings do not support.\n"
+    "- Never claim for the project anything an area meaning lists "
+    "under its cannot_determine.\n"
+    "- Never smooth over a gap between areas: if the area meanings "
+    "do not say how two areas connect, that belongs in "
+    "cannot_determine, not in a plausible bridge."
+)
+
+PROJECT_ROLLUP_RESPONSE_FORMAT = {
+    "what_this_project_establishes": "<what the project, as a whole, establishes, in plain words>",
+    "how_the_pieces_chain": "<which areas feed which; where the weight sits; how the pieces assemble>",
+    "what_it_hands_on": "<what someone outside the project can now use because it exists>",
+    "new_questions": ["<a follow-up question this project makes askable>"],
+    "for_other_ais": {
+        "summary": "<one paragraph: machine-readable summary of the project's state and contents>",
+        "key_areas": [{"name": "<area name>",
+                       "role": "<its role in the project>"}],
+        "dependencies": [{"area": "<area name>",
+                          "depends_on": ["<area it builds on>"]}],
+    },
+    "cannot_determine": ["<an aspect the area meanings do not settle - roll-up's own additions only>"],
+}
+
+# Per-level wiring for the tower roll-ups. The discipline is the
+# point: an area roll-up's children are file meanings and nothing
+# else; the project roll-up's children are area meanings and nothing
+# else. No level ever sees beneath its child level.
+_TOWER_LEVELS = {
+    "area": {
+        "system": AREA_ROLLUP_SYSTEM,
+        "format": AREA_ROLLUP_RESPONSE_FORMAT,
+        "establishes_key": "what_this_area_establishes",
+        "items_key": "key_files", "item_key": "file",
+        "child_key": "file_meanings", "child_kind": "file_meaning",
+        "covered_key": "files_covered", "missing_key": "files_missing",
+        "meaning_kind": "area_meaning",
+        "subject_label": "AREA",
+        "children_label": ("FILE MEANING BUNDLES for this area (the "
+                           "only input; nothing beneath the file "
+                           "level is provided or may be assumed)"),
+        "title": "Area meaning",
+        "items_heading": "Key files",
+        "deps_heading": "Dependencies between files",
+        "provenance_children": "from_file_meanings",
+        "provenance_missing": "from_missing_files",
+        "missing_entry": ("No file meaning exists for file %s "
+                          "(status: %s); what it establishes could "
+                          "not be determined."),
+        "child_noun": "file meaning",
+    },
+    "project": {
+        "system": PROJECT_ROLLUP_SYSTEM,
+        "format": PROJECT_ROLLUP_RESPONSE_FORMAT,
+        "establishes_key": "what_this_project_establishes",
+        "items_key": "key_areas", "item_key": "area",
+        "child_key": "area_meanings", "child_kind": "area_meaning",
+        "covered_key": "areas_covered", "missing_key": "areas_missing",
+        "meaning_kind": "project_meaning",
+        "subject_label": "PROJECT",
+        "children_label": ("AREA MEANING BUNDLES for this project "
+                           "(the only input; nothing beneath the "
+                           "area level is provided or may be "
+                           "assumed)"),
+        "title": "Project meaning",
+        "items_heading": "Key areas",
+        "deps_heading": "Dependencies between areas",
+        "provenance_children": "from_area_meanings",
+        "provenance_missing": "from_missing_areas",
+        "missing_entry": ("No area meaning exists for area %s "
+                          "(status: %s); what it establishes could "
+                          "not be determined."),
+        "child_noun": "area meaning",
+    },
+}
+
+
+def validate_level_rollup_response(obj, level):
+    """Shape-check an area/project roll-up response. Mirrors
+    validate_rollup_response one level up, parameterised by the
+    level's section names. Returns a normalised dict with
+    level-neutral keys, or None if the shape is wrong."""
+    spec = _TOWER_LEVELS[level]
+    if not isinstance(obj, dict):
+        return None
+
+    def req_str(key):
+        v = obj.get(key)
+        return v if isinstance(v, str) else None
+
+    def str_list(v):
+        if isinstance(v, list) and all(isinstance(x, str) for x in v):
+            return list(v)
+        return None
+
+    establishes = req_str(spec["establishes_key"])
+    chain = req_str("how_the_pieces_chain")
+    hands = req_str("what_it_hands_on")
+    if None in (establishes, chain, hands):
+        return None
+    questions = str_list(obj.get("new_questions"))
+    if questions is None:
+        return None
+    foa = obj.get("for_other_ais")
+    if not isinstance(foa, dict):
+        return None
+    summary = foa.get("summary")
+    if not isinstance(summary, str):
+        return None
+    raw_key = foa.get(spec["items_key"])
+    if not isinstance(raw_key, list):
+        return None
+    key_items = []
+    for item in raw_key:
+        if not isinstance(item, dict):
+            return None
+        name, role = item.get("name"), item.get("role")
+        if not isinstance(name, str) or not isinstance(role, str):
+            return None
+        key_items.append({"name": name, "role": role})
+    raw_deps = foa.get("dependencies")
+    if not isinstance(raw_deps, list):
+        return None
+    dependencies = []
+    for item in raw_deps:
+        if not isinstance(item, dict):
+            return None
+        itm = item.get(spec["item_key"])
+        on = str_list(item.get("depends_on"))
+        if not isinstance(itm, str) or on is None:
+            return None
+        dependencies.append({"name": itm, "depends_on": on})
+    cannot = str_list(obj.get("cannot_determine", []))
+    if cannot is None:
+        return None
+    return {"establishes": establishes, "chain": chain, "hands": hands,
+            "questions": questions,
+            "for_other_ais": {"summary": summary,
+                              "key_items": key_items,
+                              "dependencies": dependencies},
+            "cannot_determine": cannot}
+
+
+def parse_level_rollup_response(raw, level):
+    """Parse and shape-validate a tower roll-up response body;
+    dict or None."""
+    if raw is None:
+        return None
+    try:
+        return validate_level_rollup_response(json.loads(raw), level)
+    except Exception:
+        pass
+    try:
+        start, end = raw.index("{"), raw.rindex("}")
+        return validate_level_rollup_response(
+            json.loads(raw[start:end + 1]), level)
+    except Exception:
+        return None
+
+
+def level_rollup_user_message(level, subject, children):
+    """The API-mode tower roll-up message. It carries the child
+    level's bundles and nothing else - above all, never anything
+    from beneath the child level."""
+    spec = _TOWER_LEVELS[level]
+    return ("%s: %s\n\n%s:\n%s\n"
+            % (spec["subject_label"], subject, spec["children_label"],
+               json.dumps(children, indent=2, ensure_ascii=False)))
+
+
+def call_level_rollup_api(cfg, level, subject, children):
+    """One tower roll-up call against the configured backend (the
+    same route the explainer and the file roll-up use). Returns
+    (raw, parsed, error). Exactly one attempt."""
+    spec = _TOWER_LEVELS[level]
+    ccfg = cfg["critic"]
+    key = Path(ccfg["api_key_path"]).expanduser().read_text().strip()
+    body = {"model": ccfg["model"],
+            "messages": [{"role": "system", "content": spec["system"]},
+                         {"role": "user",
+                          "content": level_rollup_user_message(
+                              level, subject, children)}]}
+    if ccfg.get("temperature") is not None:
+        body["temperature"] = ccfg["temperature"]
+    req = urllib.request.Request(ccfg["api_url"],
+                                 data=json.dumps(body).encode(),
+                                 method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return None, None, "HTTP %d" % e.code
+    except Exception as e:  # network etc.
+        return None, None, "%s: %s" % (type(e).__name__, e)
+    raw = data["choices"][0]["message"]["content"]
+    return raw, parse_level_rollup_response(raw, level), None
+
+
+def call_agent_level_rollup(out_dir, stem, level, subject, children,
+                            timeout_s):
+    """Agent tower roll-up: file exchange next to the roll-up,
+    mirroring the agent file roll-up. Writes <stem>_request.json -
+    the child level's bundles, the instructions, the required
+    response shape; never anything from beneath the child level -
+    then polls for <stem>_response.json until timeout_s elapse.
+    Returns (raw, parsed, error, note)."""
+    spec = _TOWER_LEVELS[level]
+    request = {
+        "vcheck_record": RECORD_VERSION,
+        "rollup_mode": "agent",
+        "level": level,
+        "subject": subject,
+        spec["child_key"]: children,
+        "instructions": spec["system"],
+        "response_format": spec["format"],
+        "respond_with": ("Write your answer as ONE JSON object with "
+                         "exactly the response_format shape to a "
+                         "file named %s_response.json in this same "
+                         "folder." % stem),
+    }
+    req_path = out_dir / (stem + "_request.json")
+    write_json(req_path, request)
+    resp_path = out_dir / (stem + "_response.json")
+    print("AGENT %s ROLL-UP: request written to %s"
+          % (level.upper(), req_path), flush=True)
+    print("AGENT %s ROLL-UP: waiting up to %ds for %s"
+          % (level.upper(), timeout_s, resp_path), flush=True)
+    deadline = time.time() + timeout_s
+    while True:
+        if resp_path.exists():
+            raw = resp_path.read_text()
+            parsed = parse_level_rollup_response(raw, level)
+            if parsed is not None:
+                return raw, parsed, None, None
+            for _ in range(5):
+                time.sleep(1)
+                raw = resp_path.read_text()
+                parsed = parse_level_rollup_response(raw, level)
+                if parsed is not None:
+                    return raw, parsed, None, None
+            return raw, None, None, ("%s_response.json failed shape "
+                                     "validation" % stem)
+        if time.time() >= deadline:
+            return (None, None,
+                    "agent %s roll-up: no response within %ds"
+                    % (level, timeout_s), None)
+        time.sleep(2)
+
+
+def render_level_meaning_md(level, subject, resp, rrec, cannot):
+    """Render an area/project meaning .md from a validated roll-up
+    response plus the mechanically propagated cannot_determine
+    union. The translation-not-verification label is part of the
+    template, as at every level of the tower."""
+    spec = _TOWER_LEVELS[level]
+    if rrec.get("mode") == "api":
+        who = "api mode (%s / %s)" % (rrec.get("provider"),
+                                      rrec.get("model"))
+    else:
+        who = "agent mode (file exchange)"
+    out = []
+    out.append("# %s — %s" % (spec["title"], subject))
+    out.append("")
+    out.append("> **Translation, not verification.** This %s meaning "
+               "was rolled up by vcheck's roll-up explainer (%s) "
+               "from the %ss beneath it ONLY - the explainer never "
+               "saw anything beneath that level. It is not itself a "
+               "check and it does not add to or change any verdict: "
+               "the verdicts of record come only from the project "
+               "check's executed compiles."
+               % (level, who, spec["child_noun"]))
+    out.append("")
+    out.append("## What this %s establishes" % level)
+    out.append("")
+    out.append(resp["establishes"])
+    out.append("")
+    out.append("## How the pieces chain")
+    out.append("")
+    out.append(resp["chain"])
+    out.append("")
+    out.append("## What it hands on")
+    out.append("")
+    out.append(resp["hands"])
+    out.append("")
+    out.append("## New questions it opens")
+    out.append("")
+    if resp["questions"]:
+        for q in resp["questions"]:
+            out.append("- " + q)
+    else:
+        out.append("(The roll-up recorded none.)")
+    foa = resp["for_other_ais"]
+    out.append("")
+    out.append("## For other AIs")
+    out.append("")
+    out.append("**Summary.** " + foa["summary"])
+    out.append("")
+    out.append("**%s**" % spec["items_heading"])
+    out.append("")
+    if foa["key_items"]:
+        for kt in foa["key_items"]:
+            out.append("- `" + kt["name"] + "` — " + kt["role"])
+    else:
+        out.append("- (none recorded)")
+    out.append("")
+    out.append("**%s**" % spec["deps_heading"])
+    out.append("")
+    if foa["dependencies"]:
+        for d in foa["dependencies"]:
+            if d["depends_on"]:
+                out.append("- `" + d["name"] + "` depends on "
+                           + ", ".join("`" + x + "`"
+                                       for x in d["depends_on"]))
+            else:
+                out.append("- `" + d["name"] + "` — no dependencies "
+                           "recorded at this level")
+    else:
+        out.append("- (none recorded)")
+    out.append("")
+    out.append("## What could not be determined")
+    out.append("")
+    out.append("Propagated mechanically from the %ss beneath this "
+               "%s (plus any the roll-up itself added) - never "
+               "laundered away by summarising:"
+               % (spec["child_noun"], level))
+    out.append("")
+    if cannot:
+        for c in cannot:
+            out.append("- " + c)
+    else:
+        out.append("Nothing was flagged as indeterminable at any "
+                   "level beneath this %s." % level)
+    out.append("")
+    return "\n".join(out)
+
+
+def run_level_rollup(out_dir, stem, cfg, level, subject, children,
+                     missing, mode=None, timeout_s=None):
+    """Roll one area's (or the project's) meaning up from the child
+    level's bundles only.
+
+    `children` is the roll-up's ONLY substantive input: one entry
+    per child that has a meaning bundle, read back from that
+    bundle's meaning file on disk, each carrying its "name".
+    `missing` lists the children with no bundle ({"name",
+    "status"}); each contributes a mechanical cannot_determine
+    entry - a missing child's content is indeterminable by
+    construction. Mode resolution and the one-API-attempt-then-
+    agent fallback mirror run_file_rollup. Writes <stem>.json
+    always; writes the meaning bundle (<level>_meaning.md / .json)
+    only when a roll-up answered. The meaning's cannot_determine
+    is computed HERE, in code, as the ordered union of the
+    children's lists, the missing-child entries, and the roll-up's
+    own additions. The roll-up's input size (children count and
+    serialized bytes) is recorded in <stem>.json: a roll-up takes
+    its child level as a single request, and that limit stays
+    visible in the record (see ROADMAP.md, phase 3). Returns the
+    roll-up record dict."""
+    spec = _TOWER_LEVELS[level]
+    ecfg = cfg.get("explainer") or {}
+    mode = mode or ecfg.get("mode", "api")
+    if timeout_s is None:
+        timeout_s = int(ecfg.get("agent_timeout", 600))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    input_bytes = len(json.dumps(children, ensure_ascii=False)
+                      .encode("utf-8"))
+    attempts = []
+    resp = None
+    used_mode = None
+    order = ["agent"] if mode == "agent" else ["api", "agent"]
+    for m in order:
+        if m == "api":
+            raw, parsed, err = call_level_rollup_api(cfg, level,
+                                                     subject,
+                                                     children)
+            if err:
+                attempts.append({"mode": "api", "status": "unavailable",
+                                 "error": err})
+                continue
+            (out_dir / (stem + "_raw.txt")).write_text(raw or "")
+            if parsed is None:
+                attempts.append({"mode": "api", "status": "parse-error"})
+                continue
+            attempts.append({"mode": "api", "status": "answered"})
+            resp, used_mode = parsed, "api"
+            break
+        else:
+            raw, parsed, err, note = call_agent_level_rollup(
+                out_dir, stem, level, subject, children, timeout_s)
+            if err:
+                attempts.append({"mode": "agent",
+                                 "status": "unavailable", "error": err})
+                continue
+            if parsed is None:
+                att = {"mode": "agent", "status": "parse-error"}
+                if note:
+                    att["detail"] = note
+                attempts.append(att)
+                continue
+            attempts.append({"mode": "agent", "status": "answered"})
+            resp, used_mode = parsed, "agent"
+            break
+    rrec = {"vcheck_record": RECORD_VERSION,
+            "kind": level + "_rollup",
+            "level": level, "subject": subject,
+            "requested_mode": mode,
+            "attempts": attempts, "generated": stamp,
+            "input": {"children": len(children),
+                      "missing_children": len(missing),
+                      "input_bytes": input_bytes},
+            "note": ("Translation, not verification: this roll-up "
+                     "was produced from the %ss beneath it only; "
+                     "the roll-up explainer never saw anything "
+                     "beneath that level." % spec["child_noun"])}
+    if resp is not None:
+        rrec["status"] = "answered"
+        rrec["mode"] = used_mode
+        if used_mode == "api":
+            rrec["provider"] = cfg["critic"]["provider"]
+            rrec["model"] = cfg["critic"]["model"]
+        from_children = []
+        for c in children:
+            for x in c.get("cannot_determine") or []:
+                if x not in from_children:
+                    from_children.append(x)
+        from_missing = []
+        for miss in missing:
+            entry = spec["missing_entry"] % (miss["name"],
+                                             miss["status"])
+            if entry not in from_missing:
+                from_missing.append(entry)
+        cannot = list(from_children)
+        for x in from_missing + list(resp["cannot_determine"]):
+            if x not in cannot:
+                cannot.append(x)
+        bundle = {"vcheck_record": RECORD_VERSION,
+                  "kind": spec["meaning_kind"],
+                  "translation_not_verification": True,
+                  "level": level,
+                  "subject": subject,
+                  "generated": stamp,
+                  "explainer": {"mode": used_mode,
+                                "provider": rrec.get("provider"),
+                                "model": rrec.get("model")},
+                  spec["covered_key"]: [c["name"] for c in children],
+                  spec["missing_key"]: [m["name"] for m in missing],
+                  "sections": {
+                      spec["establishes_key"]: resp["establishes"],
+                      "how_the_pieces_chain": resp["chain"],
+                      "what_it_hands_on": resp["hands"],
+                      "new_questions": resp["questions"]},
+                  "for_other_ais": {
+                      "summary": resp["for_other_ais"]["summary"],
+                      spec["items_key"]:
+                          resp["for_other_ais"]["key_items"],
+                      "dependencies": [
+                          {spec["item_key"]: d["name"],
+                           "depends_on": d["depends_on"]}
+                          for d in resp["for_other_ais"]
+                              ["dependencies"]]},
+                  "cannot_determine": cannot,
+                  "cannot_determine_provenance": {
+                      spec["provenance_children"]: from_children,
+                      spec["provenance_missing"]: from_missing,
+                      "added_by_rollup":
+                          list(resp["cannot_determine"])}}
+        write_json(out_dir / (spec["meaning_kind"] + ".json"), bundle)
+        (out_dir / (spec["meaning_kind"] + ".md")).write_text(
+            render_level_meaning_md(level, subject, resp, rrec,
+                                    cannot))
+        rrec["files"] = [spec["meaning_kind"] + ".md",
+                         spec["meaning_kind"] + ".json"]
+        rrec["cannot_determine"] = cannot
+    else:
+        rrec["status"] = (attempts[-1]["status"] if attempts
+                          else "unavailable")
+        rrec["mode"] = None
+    write_json(out_dir / (stem + ".json"), rrec)
+    return rrec
+
+
+# ---------------------------------------------------------------------
+# The assembly critic: a chair that attacks a roll-up for
+# overclaiming against the bundles beneath it. Its objections are
+# citations before they are opinions - a mechanical gate verifies
+# both quotes in code before an objection counts.
+# ---------------------------------------------------------------------
+
+ASSEMBLY_SYSTEM = (
+    "You are the assembly critic of vcheck, a verification "
+    "pipeline. A roll-up - a summary written one level up in "
+    "vcheck's meaning tower - has been produced from the bundles "
+    "directly beneath it. Your only job is to attack the roll-up "
+    "for OVERCLAIMING: places where it asserts something its child "
+    "bundles do not support, or asserts as settled something a "
+    "child bundle explicitly leaves in its cannot_determine "
+    "list.\n"
+    "You are given the roll-up and the child bundles it "
+    "summarises. Answer with ONLY a JSON object, no other text, "
+    "with exactly this shape:\n"
+    '{"objections": [{"claim_quote": "<one exact sentence copied '
+    'VERBATIM from the roll-up>", "child": "<the name of the '
+    'child bundle the objection is anchored in>", "child_quote": '
+    '"<exact text copied VERBATIM from that child bundle: for a '
+    'contradiction objection, the child text the claim conflicts '
+    'with; for an absence objection, the child\'s cannot_determine '
+    'entry the claim overruns>", "kind": "contradiction" or '
+    '"absence", "explanation": "<why the pair conflicts, or what '
+    'the claim asserts beyond what the child leaves open>"}]}\n'
+    "If the roll-up overclaims nowhere you can anchor in verbatim "
+    "quotes, answer {\"objections\": []}.\n"
+    "RULES (they override everything):\n"
+    "- Every quote must be copied character for character. A "
+    "mechanical gate verifies both quotes before any objection "
+    "counts: an objection whose quotes do not check out verbatim "
+    "is recorded INVALID and decides nothing.\n"
+    "- One objection per overclaim. Do not invent overclaims to "
+    "look thorough; an empty list is a legitimate answer.\n"
+    "- You are attacking the summary, not re-judging the results "
+    "beneath it: the verdicts under the roll-up are not yours to "
+    "revisit."
+)
+
+ASSEMBLY_RESPONSE_FORMAT = {
+    "objections": [
+        {"claim_quote": "<one exact sentence copied verbatim from the roll-up>",
+         "child": "<name of the child bundle the objection is anchored in>",
+         "child_quote": "<exact text copied verbatim from that child bundle (contradiction), or the child's exact cannot_determine entry (absence)>",
+         "kind": "contradiction | absence",
+         "explanation": "<why the pair conflicts, or what the claim asserts beyond what the child leaves open>"}],
+}
+
+ASSEMBLY_PASSED_MEANING = (
+    "passed records that the assembly critic ran and no objection "
+    "survived the mechanical citation gate; it is the outcome of "
+    "the check that ran, not a proof that the roll-up is free of "
+    "overclaim.")
+
+
+def validate_assembly_response(obj):
+    """Shape-check an assembly critic response (either mode).
+    Returns {"objections": [...]} normalised, or None if the shape
+    is wrong. Quotes and the child name must be non-empty strings;
+    kind must be "contradiction" or "absence"."""
+    if not isinstance(obj, dict):
+        return None
+    raw = obj.get("objections")
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        cq = item.get("claim_quote")
+        ch = item.get("child")
+        chq = item.get("child_quote")
+        kind = item.get("kind")
+        expl = item.get("explanation")
+        if not (isinstance(cq, str) and cq):
+            return None
+        if not (isinstance(ch, str) and ch):
+            return None
+        if not (isinstance(chq, str) and chq):
+            return None
+        if kind not in ("contradiction", "absence"):
+            return None
+        if not isinstance(expl, str):
+            return None
+        out.append({"claim_quote": cq, "child": ch,
+                    "child_quote": chq, "kind": kind,
+                    "explanation": expl})
+    return {"objections": out}
+
+
+def parse_assembly_response(raw):
+    """Parse and shape-validate an assembly critic response body;
+    dict or None."""
+    if raw is None:
+        return None
+    try:
+        return validate_assembly_response(json.loads(raw))
+    except Exception:
+        pass
+    try:
+        start, end = raw.index("{"), raw.rindex("}")
+        return validate_assembly_response(
+            json.loads(raw[start:end + 1]))
+    except Exception:
+        return None
+
+
+def _collect_strings(obj, out):
+    """Every string in a bundle structure, except the
+    cannot_determine machinery (checked separately by the absence
+    gate)."""
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("cannot_determine",
+                     "cannot_determine_provenance"):
+                continue
+            _collect_strings(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_strings(v, out)
+
+
+def bundle_claim_text(bundle):
+    """The quotable prose of a meaning bundle: its sections, its
+    for-other-AIs content, and (for theorem bundles) its statement
+    and quoted key lines. This is the text a claim_quote or a
+    contradiction child_quote must appear in, verbatim."""
+    parts = []
+    for key in ("sections", "for_other_ais", "key_lines",
+                "statement"):
+        if key in bundle:
+            _collect_strings(bundle[key], parts)
+    if not parts:
+        _collect_strings(bundle, parts)
+    return "\n".join(parts)
+
+
+def gate_assembly_objections(objections, rollup_bundle,
+                             children_by_name):
+    """The assembly critic's mechanical gate. An objection is
+    CONFIRMED only when its citations check out in code: the
+    claim_quote appears verbatim in the roll-up, AND - for a
+    contradiction objection - the child_quote appears verbatim in
+    the named child bundle, or - for an absence objection - the
+    child_quote appears verbatim in the named child's
+    cannot_determine list. The conflict reading is the critic's;
+    the citations are the code's. An objection whose citations
+    fail is INVALID and decides nothing. Returns the objections
+    with their gate outcomes recorded."""
+    rollup_text = bundle_claim_text(rollup_bundle)
+    gated = []
+    for ob in objections:
+        rec = dict(ob)
+        reasons = []
+        child = children_by_name.get(ob["child"])
+        if ob["claim_quote"] not in rollup_text:
+            reasons.append("claim_quote not found verbatim in the "
+                           "roll-up")
+        if child is None:
+            reasons.append("child %r is not one of the roll-up's "
+                           "children" % ob["child"])
+        elif ob["kind"] == "contradiction":
+            if ob["child_quote"] not in bundle_claim_text(child):
+                reasons.append("child_quote not found verbatim in "
+                               "child %r" % ob["child"])
+        else:  # absence
+            entries = child.get("cannot_determine") or []
+            hit = [e for e in entries
+                   if ob["child_quote"] == e
+                   or ob["child_quote"] in e]
+            if not hit:
+                reasons.append("child_quote not found in child "
+                               "%r's cannot_determine list"
+                               % ob["child"])
+            else:
+                rec["matched_cannot_determine"] = hit[0]
+        rec["gate"] = "confirmed" if not reasons else "invalid"
+        rec["gate_reasons"] = reasons
+        gated.append(rec)
+    return gated
+
+
+def assembly_user_message(level, subject, rollup_bundle, children):
+    """The API-mode assembly message: the roll-up under attack and
+    the child bundles it summarises - the only evidence."""
+    return ("ROLL-UP UNDER ATTACK (%s level): %s\n%s\n\n"
+            "CHILD BUNDLES it summarises (the only evidence; quote "
+            "them verbatim):\n%s\n"
+            % (level, subject,
+               json.dumps(rollup_bundle, indent=2,
+                          ensure_ascii=False),
+               json.dumps(children, indent=2, ensure_ascii=False)))
+
+
+def call_assembly_api(cfg, level, subject, rollup_bundle, children):
+    """One assembly critic call against the configured backend.
+    Returns (raw, parsed, error). Exactly one attempt."""
+    ccfg = cfg["critic"]
+    key = Path(ccfg["api_key_path"]).expanduser().read_text().strip()
+    body = {"model": ccfg["model"],
+            "messages": [{"role": "system",
+                          "content": ASSEMBLY_SYSTEM},
+                         {"role": "user",
+                          "content": assembly_user_message(
+                              level, subject, rollup_bundle,
+                              children)}]}
+    if ccfg.get("temperature") is not None:
+        body["temperature"] = ccfg["temperature"]
+    req = urllib.request.Request(ccfg["api_url"],
+                                 data=json.dumps(body).encode(),
+                                 method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return None, None, "HTTP %d" % e.code
+    except Exception as e:  # network etc.
+        return None, None, "%s: %s" % (type(e).__name__, e)
+    raw = data["choices"][0]["message"]["content"]
+    return raw, parse_assembly_response(raw), None
+
+
+def call_agent_assembly(out_dir, level, subject, rollup_bundle,
+                        children, timeout_s):
+    """Agent assembly critic: file exchange next to the roll-up,
+    mirroring the agent explainer and roll-ups. Writes
+    assembly_request.json (the roll-up, the child bundles, the
+    instructions, the required response shape), then polls for
+    assembly_response.json until timeout_s elapse. Returns (raw,
+    parsed, error, note)."""
+    request = {
+        "vcheck_record": RECORD_VERSION,
+        "assembly_mode": "agent",
+        "level": level,
+        "subject": subject,
+        "rollup": rollup_bundle,
+        "child_bundles": children,
+        "instructions": ASSEMBLY_SYSTEM,
+        "response_format": ASSEMBLY_RESPONSE_FORMAT,
+        "respond_with": ("Write your answer as ONE JSON object with "
+                         "exactly the response_format shape to a "
+                         "file named assembly_response.json in this "
+                         "same folder."),
+    }
+    req_path = out_dir / "assembly_request.json"
+    write_json(req_path, request)
+    resp_path = out_dir / "assembly_response.json"
+    print("AGENT ASSEMBLY CRITIC: request written to %s" % req_path,
+          flush=True)
+    print("AGENT ASSEMBLY CRITIC: waiting up to %ds for %s"
+          % (timeout_s, resp_path), flush=True)
+    deadline = time.time() + timeout_s
+    while True:
+        if resp_path.exists():
+            raw = resp_path.read_text()
+            parsed = parse_assembly_response(raw)
+            if parsed is not None:
+                return raw, parsed, None, None
+            for _ in range(5):
+                time.sleep(1)
+                raw = resp_path.read_text()
+                parsed = parse_assembly_response(raw)
+                if parsed is not None:
+                    return raw, parsed, None, None
+            return raw, None, None, ("assembly_response.json failed "
+                                     "shape validation")
+        if time.time() >= deadline:
+            return (None, None,
+                    "agent assembly critic: no response within %ds"
+                    % timeout_s, None)
+        time.sleep(2)
+
+
+def run_assembly(out_dir, cfg, level, subject, rollup_bundle,
+                 children, name_key, mode=None, timeout_s=None):
+    """Seat the assembly critic against one roll-up bundle.
+
+    `rollup_bundle` is the bundle as written on disk; `children`
+    are the child bundles it summarises (the same entries the
+    roll-up was built from), named by `name_key` (or "name"). The
+    critic's objections pass through gate_assembly_objections
+    before any of them counts: a roll-up with at least one
+    CONFIRMED objection is recorded "flagged"; a roll-up the
+    critic answered with no confirmed objection is recorded
+    "passed" - ASSEMBLY_PASSED_MEANING states what that word
+    covers. Mode resolution and the one-API-attempt-then-agent
+    fallback mirror run_explainer / run_file_rollup. Writes
+    assembly.json next to the roll-up, always. Returns the
+    assembly record dict."""
+    ecfg = cfg.get("explainer") or {}
+    mode = mode or ecfg.get("mode", "api")
+    if timeout_s is None:
+        timeout_s = int(ecfg.get("agent_timeout", 600))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    children_by_name = {}
+    for c in children:
+        nm = c.get("name") or c.get(name_key)
+        if nm:
+            children_by_name[nm] = c
+    attempts = []
+    gated = None
+    used_mode = None
+    order = ["agent"] if mode == "agent" else ["api", "agent"]
+    for m in order:
+        if m == "api":
+            raw, parsed, err = call_assembly_api(cfg, level, subject,
+                                                 rollup_bundle,
+                                                 children)
+            if err:
+                attempts.append({"mode": "api", "status": "unavailable",
+                                 "error": err})
+                continue
+            (out_dir / "assembly_raw.txt").write_text(raw or "")
+            if parsed is None:
+                attempts.append({"mode": "api", "status": "parse-error"})
+                continue
+            attempts.append({"mode": "api", "status": "answered"})
+            gated = gate_assembly_objections(parsed["objections"],
+                                             rollup_bundle,
+                                             children_by_name)
+            used_mode = "api"
+            break
+        else:
+            raw, parsed, err, note = call_agent_assembly(
+                out_dir, level, subject, rollup_bundle, children,
+                timeout_s)
+            if err:
+                attempts.append({"mode": "agent",
+                                 "status": "unavailable", "error": err})
+                continue
+            if parsed is None:
+                att = {"mode": "agent", "status": "parse-error"}
+                if note:
+                    att["detail"] = note
+                attempts.append(att)
+                continue
+            attempts.append({"mode": "agent", "status": "answered"})
+            gated = gate_assembly_objections(parsed["objections"],
+                                             rollup_bundle,
+                                             children_by_name)
+            used_mode = "agent"
+            break
+    arec = {"vcheck_record": RECORD_VERSION,
+            "kind": "assembly_check",
+            "level": level, "subject": subject,
+            "requested_mode": mode,
+            "attempts": attempts, "generated": stamp,
+            "meaning_of_passed": ASSEMBLY_PASSED_MEANING,
+            "note": ("The assembly critic attacks a roll-up for "
+                     "overclaiming against the bundles beneath it. "
+                     "An objection counts only when the mechanical "
+                     "citation gate confirms its quotes verbatim; "
+                     "a flagged roll-up is flagged here and in the "
+                     "parent project record, never silently "
+                     "believed.")}
+    if gated is not None:
+        confirmed = [g for g in gated if g["gate"] == "confirmed"]
+        invalid = [g for g in gated if g["gate"] == "invalid"]
+        arec["status"] = "flagged" if confirmed else "passed"
+        arec["mode"] = used_mode
+        if used_mode == "api":
+            arec["provider"] = cfg["critic"]["provider"]
+            arec["model"] = cfg["critic"]["model"]
+        arec["objections"] = gated
+        arec["confirmed_count"] = len(confirmed)
+        arec["invalid_count"] = len(invalid)
+    else:
+        arec["status"] = (attempts[-1]["status"] if attempts
+                          else "unavailable")
+        arec["mode"] = None
+        arec["objections"] = []
+        arec["confirmed_count"] = 0
+        arec["invalid_count"] = 0
+    write_json(out_dir / "assembly.json", arec)
+    return arec
+
+
+def _count_assembly(counts, status):
+    """Fold one assembly outcome into the run's assembly counts.
+    Every roll-up slot contributes exactly one count: the
+    assembly's own status when it ran, "not-run" when there was no
+    answered roll-up to attack."""
+    if status in ("passed", "flagged"):
+        counts[status] += 1
+    elif status == "not-run":
+        counts["not-run"] += 1
+    else:
+        counts["unavailable"] += 1
+
+
+def run_project_tower(run_dir, record, file_recs, cfg, mode=None,
+                      timeout_s=None, assembly_mode=None,
+                      assembly_counts=None, stamp=None):
+    """The project tower step (roadmap phase 3), run at the end of
+    run_project_explain.
+
+    Groups the run's files by area (the first path component under
+    the project root; root files are the "(root)" area). Each area
+    with at least one file meaning gets an area roll-up whose ONLY
+    input is that area's file meanings, read back from disk; then
+    the project roll-up is built from the area meanings only. An
+    area with no file meaning is recorded skipped, never silently
+    absent - and it still appears at project level as a missing
+    child with a mechanical cannot_determine entry. The assembly
+    critic is seated against every area roll-up and the project
+    roll-up (the file-level roll-ups are attacked in the per-file
+    loop). Appends ONE ledger line (event: project_tower). Returns
+    (area_recs, project_rec, tower_counts)."""
+    run_dir = Path(run_dir)
+    explain_root = run_dir / "explain"
+    if assembly_counts is None:
+        assembly_counts = {"passed": 0, "flagged": 0,
+                           "unavailable": 0, "not-run": 0}
+    if stamp is None:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    areas = {}
+    for frec in file_recs:
+        areas.setdefault(_area_of(frec["file"]), []).append(frec)
+    tower_counts = {"areas_total": len(areas),
+                    "areas_rolled_up": 0,
+                    "areas_skipped": 0,
+                    "areas_rollup_failed": 0,
+                    "project_rollup": "not-run"}
+    area_recs = []
+    for area in sorted(areas):
+        frecs = areas[area]
+        children, missing = [], []
+        for frec in frecs:
+            rel = frec["file"]
+            fm_path = (explain_root / _project_explain_folder(rel)
+                       / "file_meaning.json")
+            if fm_path.exists():
+                fm = json.loads(fm_path.read_text())
+                children.append({
+                    "name": rel, "file": rel, "kind": "file_meaning",
+                    "sections": fm["sections"],
+                    "for_other_ais": fm["for_other_ais"],
+                    "cannot_determine": fm["cannot_determine"],
+                    "theorems_covered": fm.get("theorems_covered"),
+                    "theorems_missing": fm.get("theorems_missing")})
+            else:
+                missing.append({"name": rel,
+                                "status": frec["explain_status"]})
+        arec = {"area": area,
+                "files": [f["file"] for f in frecs],
+                "files_covered": [c["name"] for c in children],
+                "files_missing": [m["name"] for m in missing],
+                "rollup": None,
+                "assembly": {"status": "not-run"}}
+        if not children:
+            arec["rollup"] = {"status": "skipped-no-meanings"}
+            tower_counts["areas_skipped"] += 1
+            _count_assembly(assembly_counts, "not-run")
+            print("  [area skipped-no-meanings] %s" % area)
+        else:
+            adir = explain_root / "areas" / _area_folder(area)
+            adir.mkdir(parents=True, exist_ok=True)
+            rrec = run_level_rollup(adir, "rollup", cfg, "area",
+                                    area, children, missing,
+                                    mode=mode, timeout_s=timeout_s)
+            arec["rollup"] = {"status": rrec["status"],
+                              "mode": rrec.get("mode"),
+                              "attempts": rrec["attempts"],
+                              "input": rrec["input"]}
+            print("  [area rollup %s] %s" % (rrec["status"], area))
+            if rrec["status"] == "answered":
+                tower_counts["areas_rolled_up"] += 1
+                abundle = json.loads(
+                    (adir / "area_meaning.json").read_text())
+                asm = run_assembly(adir, cfg, "area", area, abundle,
+                                   children, "file",
+                                   mode=assembly_mode,
+                                   timeout_s=timeout_s)
+                arec["assembly"] = {
+                    "status": asm["status"], "mode": asm.get("mode"),
+                    "confirmed": asm["confirmed_count"],
+                    "invalid": asm["invalid_count"],
+                    "attempts": asm["attempts"]}
+                _count_assembly(assembly_counts, asm["status"])
+                print("  [assembly %s] area %s" % (asm["status"],
+                                                   area))
+            else:
+                tower_counts["areas_rollup_failed"] += 1
+                _count_assembly(assembly_counts, "not-run")
+        area_recs.append(arec)
+    pchildren, pmissing = [], []
+    for arec in area_recs:
+        area = arec["area"]
+        apath = (explain_root / "areas" / _area_folder(area)
+                 / "area_meaning.json")
+        if apath.exists():
+            am = json.loads(apath.read_text())
+            pchildren.append({
+                "name": area, "area": area, "kind": "area_meaning",
+                "sections": am["sections"],
+                "for_other_ais": am["for_other_ais"],
+                "cannot_determine": am["cannot_determine"],
+                "files_covered": am.get("files_covered"),
+                "files_missing": am.get("files_missing")})
+        else:
+            pmissing.append({"name": area,
+                             "status": arec["rollup"]["status"]})
+    prec = {"areas_covered": [c["name"] for c in pchildren],
+            "areas_missing": [m["name"] for m in pmissing],
+            "rollup": None,
+            "assembly": {"status": "not-run"}}
+    if not pchildren:
+        prec["rollup"] = {"status": "skipped-no-areas"}
+        tower_counts["project_rollup"] = "skipped-no-areas"
+        _count_assembly(assembly_counts, "not-run")
+        print("  [project rollup skipped-no-areas]")
+    else:
+        subject = record["path"]
+        rrec = run_level_rollup(explain_root, "project_rollup", cfg,
+                                "project", subject, pchildren,
+                                pmissing, mode=mode,
+                                timeout_s=timeout_s)
+        prec["rollup"] = {"status": rrec["status"],
+                          "mode": rrec.get("mode"),
+                          "attempts": rrec["attempts"],
+                          "input": rrec["input"]}
+        tower_counts["project_rollup"] = rrec["status"]
+        print("  [project rollup %s]" % rrec["status"])
+        if rrec["status"] == "answered":
+            pbundle = json.loads(
+                (explain_root / "project_meaning.json").read_text())
+            asm = run_assembly(explain_root, cfg, "project", subject,
+                               pbundle, pchildren, "area",
+                               mode=assembly_mode,
+                               timeout_s=timeout_s)
+            prec["assembly"] = {
+                "status": asm["status"], "mode": asm.get("mode"),
+                "confirmed": asm["confirmed_count"],
+                "invalid": asm["invalid_count"],
+                "attempts": asm["attempts"]}
+            _count_assembly(assembly_counts, asm["status"])
+            print("  [assembly %s] project" % asm["status"])
+        else:
+            _count_assembly(assembly_counts, "not-run")
+    with LEDGER.open("a") as f:
+        f.write(json.dumps({"vcheck_record": RECORD_VERSION,
+                            "ts": stamp, "event": "project_tower",
+                            "run_dir": str(run_dir),
+                            "project_ts": record["timestamp"],
+                            "tower_counts": tower_counts,
+                            "assembly_counts": assembly_counts})
+                + "\n")
+    print("PROJECT TOWER: %d area(s) rolled up, %d skipped, %d "
+          "roll-up failed; project roll-up: %s"
+          % (tower_counts["areas_rolled_up"],
+             tower_counts["areas_skipped"],
+             tower_counts["areas_rollup_failed"],
+             tower_counts["project_rollup"]))
+    print("  assembly: %d passed, %d flagged, %d unavailable, %d "
+          "not run" % (assembly_counts["passed"],
+                       assembly_counts["flagged"],
+                       assembly_counts["unavailable"],
+                       assembly_counts["not-run"]))
+    return area_recs, prec, tower_counts
+
 def _project_explain_folder(rel):
     """Folder name for one file inside a project run's explain/ tree:
     the relative path with the .lean suffix dropped and path
@@ -2057,9 +3261,10 @@ def _project_explain_folder(rel):
     return stem.replace("/", "__")
 
 
-def run_project_explain(run_dir, cfg, mode=None, timeout_s=None):
-    """The project explain phase (roadmap phase 2) over a completed
-    project run folder.
+def run_project_explain(run_dir, cfg, mode=None, timeout_s=None,
+                        assembly_mode=None):
+    """The project explain phase (roadmap phases 2 and 3) over a
+    completed project run folder.
 
     For every file whose project-check compile PASSED: run the
     existing explainer once per inventoried theorem - the claim is
@@ -2073,9 +3278,16 @@ def run_project_explain(run_dir, cfg, mode=None, timeout_s=None):
     points project.json at it, and appends ONE ledger line
     (event: project_explain). Per-theorem explainer failures follow
     the explainer's own fallback rules and are recorded per theorem,
-    never silently. Returns a process exit code: 0 when the phase
-    ran and recorded everything (partial honesty included), 1 when
-    files were explainable but no theorem bundle landed at all."""
+    never silently.
+
+    Phase 3 then continues in the same call: the assembly critic is
+    seated against every file roll-up that answered (its outcome is
+    recorded per file), and run_project_tower rolls the area and
+    project meanings up and seats the critic there too, appending
+    its own ONE ledger line (event: project_tower). Returns a
+    process exit code: 0 when the phase ran and recorded everything
+    (partial honesty included), 1 when files were explainable but
+    no theorem bundle landed at all."""
     run_dir = Path(run_dir)
     record = json.loads((run_dir / "project.json").read_text())
     root = Path(record["path"])
@@ -2087,14 +3299,21 @@ def run_project_explain(run_dir, cfg, mode=None, timeout_s=None):
               "files_explain_failed": 0, "files_skipped_failed": 0,
               "files_no_theorems": 0,
               "theorems_answered": 0, "theorems_attempted": 0}
+    assembly_counts = {"passed": 0, "flagged": 0,
+                       "unavailable": 0, "not-run": 0}
+    asm_effective = (assembly_mode if assembly_mode is not None
+                     else mode)
     file_recs = []
     for fentry in record["files"]:
         rel = fentry["file"]
         frec = {"file": rel, "compile": fentry["compile"],
-                "theorems": [], "rollup": None}
+                "theorems": [], "rollup": None,
+                "assembly": {"status": "not-run",
+                             "detail": "file not explained"}}
         if fentry["compile"] != "pass":
             frec["explain_status"] = "skipped-failed"
             counts["files_skipped_failed"] += 1
+            _count_assembly(assembly_counts, "not-run")
             file_recs.append(frec)
             print("  [skipped-failed] %s (compile: %s)"
                   % (rel, fentry["compile"]))
@@ -2102,6 +3321,7 @@ def run_project_explain(run_dir, cfg, mode=None, timeout_s=None):
         if not fentry["theorems"]:
             frec["explain_status"] = "no-theorems"
             counts["files_no_theorems"] += 1
+            _count_assembly(assembly_counts, "not-run")
             file_recs.append(frec)
             print("  [no-theorems] %s" % rel)
             continue
@@ -2112,6 +3332,7 @@ def run_project_explain(run_dir, cfg, mode=None, timeout_s=None):
             frec["explain_status"] = "error"
             frec["detail"] = "unreadable: %s" % e
             counts["files_explain_failed"] += 1
+            _count_assembly(assembly_counts, "not-run")
             file_recs.append(frec)
             print("  [error] %s (unreadable)" % rel)
             continue
@@ -2174,8 +3395,30 @@ def run_project_explain(run_dir, cfg, mode=None, timeout_s=None):
                               "mode": rrec.get("mode"),
                               "attempts": rrec["attempts"]}
             print("  [rollup %s] %s" % (rrec["status"], rel))
+            if rrec["status"] == "answered":
+                fbundle = json.loads(
+                    (fdir / "file_meaning.json").read_text())
+                asm = run_assembly(fdir, cfg, "file", rel, fbundle,
+                                   bundles, "theorem",
+                                   mode=asm_effective,
+                                   timeout_s=timeout_s)
+                frec["assembly"] = {
+                    "status": asm["status"], "mode": asm.get("mode"),
+                    "confirmed": asm["confirmed_count"],
+                    "invalid": asm["invalid_count"],
+                    "attempts": asm["attempts"]}
+                _count_assembly(assembly_counts, asm["status"])
+                print("  [assembly %s] %s" % (asm["status"], rel))
+            else:
+                frec["assembly"] = {
+                    "status": "not-run",
+                    "detail": "roll-up did not answer"}
+                _count_assembly(assembly_counts, "not-run")
         else:
             frec["rollup"] = {"status": "skipped-no-bundles"}
+            frec["assembly"] = {"status": "not-run",
+                                "detail": "no roll-up to attack"}
+            _count_assembly(assembly_counts, "not-run")
             print("  [rollup skipped-no-bundles] %s" % rel)
         answered = sum(1 for t in frec["theorems"]
                        if t["status"] == "answered")
@@ -2190,13 +3433,20 @@ def run_project_explain(run_dir, cfg, mode=None, timeout_s=None):
             frec["explain_status"] = "explain-failed"
             counts["files_explain_failed"] += 1
         file_recs.append(frec)
+    area_recs, project_rec, tower_counts = run_project_tower(
+        run_dir, record, file_recs, cfg, mode=mode,
+        timeout_s=timeout_s, assembly_mode=asm_effective,
+        assembly_counts=assembly_counts, stamp=stamp)
     erecord = {"vcheck_record": RECORD_VERSION,
                "kind": "project_explain",
                "run_dir": str(run_dir),
                "project_timestamp": record["timestamp"],
                "generated": stamp,
                "requested_explainer_mode": req_mode,
-               "counts": counts, "files": file_recs}
+               "counts": counts, "files": file_recs,
+               "areas": area_recs, "project_rollup": project_rec,
+               "tower_counts": tower_counts,
+               "assembly_counts": assembly_counts}
     write_json(run_dir / "project_explain.json", erecord)
     record["explain"] = {"record": "project_explain.json",
                           "generated": stamp, "counts": counts}
@@ -2264,13 +3514,15 @@ def main():
     p.add_argument("--timeout", type=int, default=300,
                    help="per-file compile timeout in seconds (default 300)")
     p.add_argument("--explain", action="store_true",
-                   help="after the check leg, run the phase-2 explain over the fresh run: one meaning bundle per theorem of every passing file, plus a file meaning rolled up from the bundles only")
+                   help="after the check leg, run the explain phase over the fresh run: one meaning bundle per theorem of every passing file, a file meaning rolled up from the bundles only, then the phase-3 tower (area meanings from file meanings, the project meaning from area meanings) with the assembly critic seated against every roll-up")
     p.add_argument("--explain-run", default=None,
                    help="skip the check leg and run the explain phase over an existing project run (a path, or a run timestamp under runs/)")
     p.add_argument("--explainer", choices=["api", "agent"], default=None,
                    help="explainer mode for --explain / --explain-run: api (default; configured backend, falls back to agent when unavailable) or agent (file exchange in the run folder)")
     p.add_argument("--explainer-timeout", type=int, default=None,
-                   help="agent explainer wait timeout in seconds, per theorem and per roll-up (default: config explainer.agent_timeout, 600)")
+                   help="agent wait timeout in seconds, per theorem, per roll-up and per assembly check (default: config explainer.agent_timeout, 600)")
+    p.add_argument("--assembly", choices=["api", "agent"], default=None,
+                   help="assembly critic mode for --explain / --explain-run: the critic that attacks each roll-up for overclaiming against the bundles beneath it (default: the explainer mode)")
     args = ap.parse_args()
 
     if args.cmd == "explain":

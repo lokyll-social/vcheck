@@ -237,8 +237,29 @@ theorem level can never be silently dropped on the way up.
 `--explain-run <run>` explains an existing project run without
 re-checking it.
 
-Phases 1 and 2 of the scale roadmap in `ROADMAP.md` are built; the
-project-level meaning tower and the assembly critic are phase 3.
+The tower climbs one level more. Explained files are grouped into
+areas (the first path component under the project root), each area
+gets a roll-up built *only* from its file meanings, and one project
+roll-up is built *only* from the area meanings — no level ever sees
+the level below its children, and no level re-reads source. The same
+code-computed union carries `cannot_determine` lists up both steps,
+with provenance, so uncertainty survives the climb instead of being
+smoothed away by it.
+
+Every roll-up — file, area, project — is then attacked by an
+**assembly critic** (`--assembly {api,agent}`): a chair whose only
+job is to find where the summary overclaims against the bundles
+beneath it. An objection counts only when a mechanical gate in code
+verifies its citations — the quoted sentence must appear verbatim
+in the roll-up, and the quoted counter-text must appear verbatim in
+the named child bundle (or match an entry of that child's
+`cannot_determine` list). A confirmed objection marks the roll-up
+**flagged** in the record; objections with citations that fail the
+gate are recorded invalid and decide nothing. A roll-up with no
+confirmed objection is recorded as passed — the outcome of the
+check that ran, not a proof that the roll-up is free of overclaim.
+
+All three phases of the scale roadmap in `ROADMAP.md` are built.
 
 ## Meaning layer (explain)
 A verdict says a result is correct; it does not say what the result

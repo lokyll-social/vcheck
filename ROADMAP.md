@@ -38,10 +38,14 @@ level built only from the level directly beneath it.
 2. **File meanings.** A file's meaning is written from its theorems'
    bundles only — never from a fresh read of the raw corpus. It says
    what the file, as a whole, establishes and where its weight sits.
-3. **Project meaning.** A project's meaning is written from its
-   files' meanings only. A person — or another AI — can start at the
-   top, understand the whole, and climb down only as deep as the
-   question they are carrying requires.
+3. **Area meanings.** Files are grouped by area — the first path
+   component under the project root, with the root's own files as
+   the "(root)" area — and an area's meaning is written from its
+   files' meanings only.
+4. **Project meaning.** A project's meaning is written from its
+   areas' meanings only. A person — or another AI — can start at
+   the top, understand the whole, and climb down only as deep as
+   the question they are carrying requires.
 
 No level ever reads the raw mass below the level beneath it. That is
 the discipline that keeps a tower of summaries from becoming a game
@@ -64,7 +68,17 @@ overclaiming against the bundles beneath it. It follows the house
 rule: an objection counts only when it is checkable, here against
 the cited bundles one level down. A summary that says more than its
 bundles support fails the same way a claim fails — on evidence, not
-on a model's say-so.
+on a model's say-so. Concretely, every objection must cite one
+sentence of the roll-up verbatim and one passage of a named child
+bundle verbatim — for an absence objection, the child's own
+`cannot_determine` entry the claim overruns — and a mechanical gate
+verifies both citations in code before the objection counts. An
+objection whose citations do not check out is recorded invalid and
+decides nothing. A roll-up with a confirmed objection is recorded
+FLAGGED in the parent record, never silently believed; a roll-up
+the critic clears is recorded as passed — "assembly: no overclaim
+found", the outcome of the check that ran, not a proof of
+perfection.
 
 ## Phases
 
@@ -89,10 +103,30 @@ on a model's say-so.
   is recorded as itself, as is every per-theorem explainer failure.
   The phase writes `project_explain.json` in the project run
   folder and one ledger line (`project_explain`) per run.
-- **Phase 3 — the tower and the assembly critic. Planned.** Project
-  meaning rolled up from file meanings, uncertainty propagated
-  upward by construction, and the assembly critic seated against
-  every roll-up.
+- **Phase 3 — the tower and the assembly critic. Built.** The
+  explain phase continues past the file meanings: files are
+  grouped by area (the first path component under the project
+  root; root files are the "(root)" area), each area's meaning is
+  rolled up from its file meanings only, and the project meaning
+  from the area meanings only — no level ever sees beneath its
+  child level. Uncertainty propagates upward by construction at
+  every level: each level's `cannot_determine` is the
+  code-computed union of its children's lists, plus a mechanical
+  entry for every child that has no bundle, and an area with no
+  file meaning is recorded skipped, never silently absent. The
+  assembly critic is seated against every roll-up — file, area,
+  project — under the citation gate described above: a confirmed
+  objection marks the roll-up FLAGGED in `project_explain.json`,
+  and a cleared roll-up is recorded as "assembly: no overclaim
+  found", the outcome of the check that ran. The tower step
+  appends one ledger line (`project_tower`). Known limit, stated
+  rather than solved: a roll-up takes its child level's bundles
+  as a single request, so an area with very many file meanings
+  (or a project with very many areas) can outgrow what one
+  request should carry. Every roll-up records its input size —
+  child count and serialized bytes — so the limit is visible in
+  the record; chunked or hierarchical sub-roll-ups within a level
+  are future work.
 
 No dates are promised. Each phase lands when it survives the same
 standard the tool applies to everything else: executed, recorded,
