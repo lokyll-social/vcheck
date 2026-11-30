@@ -324,7 +324,7 @@ claim vcheck has examined: Claude's claimed proof of Valiant's
 conjecture VP != VNP over every field (Anthropic, released
 2026-11-23 with the statement that no human mathematician had
 checked the proof). The whole 324-file, 72,932-line formalization
-was built on a consumer laptop (25m39s), the four headline theorems
+was built in full from source, the four headline theorems
 audited to exactly the three standard axioms, and both critics
 attacked the definitions rather than the proof - the circuit model,
 VNP's definition, the bound's shape, the characteristic
