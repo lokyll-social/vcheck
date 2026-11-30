@@ -1,4 +1,4 @@
-# Project meaning — /home/zero/pequalnp-proofs/lean/PEqualNP/Search/Helpers
+# Project meaning — PEqualNP/Search/Helpers
 
 > **Translation, not verification.** This project meaning was rolled up by vcheck's roll-up explainer (agent mode (file exchange)) from the area meanings beneath it ONLY - the explainer never saw anything beneath that level. It is not itself a check and it does not add to or change any verdict: the verdicts of record come only from the project check's executed compiles.
 

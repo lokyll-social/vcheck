@@ -2,7 +2,7 @@
   "vcheck_record": 1,
   "kind": "meaning",
   "translation_not_verification": true,
-  "run_dir": "/home/zero/vcheck/runs/20261129-155705",
+  "run_dir": "runs/20261129-155705",
   "run_timestamp": "20261129-155705",
   "claim": "The sum of the first 100 positive integers is 5050.",
   "verdict": "PASS",

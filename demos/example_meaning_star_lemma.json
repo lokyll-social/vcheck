@@ -2,7 +2,7 @@
   "vcheck_record": 1,
   "kind": "meaning",
   "translation_not_verification": true,
-  "run_dir": "/home/zero/vcheck/runs/20261129-160130",
+  "run_dir": "runs/20261129-160130",
   "run_timestamp": "20261129-160130",
   "claim": "Star counting lemma (left center): any fan-in-2 AND/OR circuit (IsAO2) computing the incidence function of a star edge set E (edges in Fin a x Fin b, all sharing the first coordinate i0) has E.card <= C.size. The file star-lemma.lean proves star_card_le_size_left in full, with no sorry.",
   "verdict": "PASS",

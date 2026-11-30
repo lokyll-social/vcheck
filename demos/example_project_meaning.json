@@ -3,7 +3,7 @@
   "kind": "project_meaning",
   "translation_not_verification": true,
   "level": "project",
-  "subject": "/home/zero/pequalnp-proofs/lean/PEqualNP/Search/Helpers",
+  "subject": "PEqualNP/Search/Helpers",
   "generated": "20261129-180627",
   "explainer": {
     "mode": "agent",
