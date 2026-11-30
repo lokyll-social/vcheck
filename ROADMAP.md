@@ -128,6 +128,30 @@ perfection.
   the record; chunked or hierarchical sub-roll-ups within a level
   are future work.
 
+## Hardening
+
+- **Check-leg compile environment. Built.** `vcheck check --lean`
+  originally compiled the proof copy in the caller's environment
+  only, so a proof bound to a lake project failed with a misleading
+  FAIL ("unknown module prefix ...") unless the caller had launched
+  vcheck under `lake env` by hand. The check leg now resolves its
+  compile environment explicitly: `--lean-project <dir>` pins the
+  project root; without it, when the caller's environment does not
+  already resolve every import of the file, bounded auto-detection
+  tries ancestor lakefiles of the original `--lean` path, then the
+  `.oma/formal-conjectures` convention (the Left to Solve layout,
+  where the project sits in a hidden subdir of the repo that holds
+  the proof, not above it), and accepts a candidate only when its
+  `lake env` search path resolves every import. `lean.json` records
+  `compile_mode` - "lake env (flag)", "lake env (detected)" or
+  "caller environment" - plus the project root and the detection
+  record of what was tried. Limits, stated rather than solved:
+  detection is bounded to those two shapes and never guesses; the
+  `.oma` layout is one platform's convention, not a standard; a
+  project whose dependencies are not built yet will not resolve
+  its imports and falls back to the caller's environment, exactly
+  as before.
+
 No dates are promised. Each phase lands when it survives the same
 standard the tool applies to everything else: executed, recorded,
 and honest about what it could not do.

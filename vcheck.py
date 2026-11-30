@@ -50,6 +50,24 @@ Verdict rules:
   mechanical pass (with no failure) passes it, and if no mechanical
   check ran the verdict is UNRESOLVED.
 
+Lean compile environment (check leg): the Lean leg needs the
+environment the proof's imports live in. A proof bound to a lake
+project compiled in a bare caller environment fails with a
+misleading FAIL ("unknown module prefix ...") unless the caller
+launched vcheck under `lake env` by hand. The check leg therefore
+resolves its compile environment explicitly (resolve_lean_project):
+--lean-project <dir> pins the project root; without it, if the
+caller's environment does not already resolve every import, bounded
+auto-detection looks for the proof's lake root - ancestor lakefiles
+of the original --lean path, then the `.oma/formal-conjectures`
+convention of the Left to Solve layout, where the project sits in a
+hidden subdir of the repo that holds the proof rather than above
+it - and accepts a candidate only when its `lake env` search path
+resolves every import of the file. lean.json records the outcome as
+compile_mode ("lake env (flag)", "lake env (detected)" or
+"caller environment"), the project root when one was used, and the
+detection record of what was tried.
+
 Meaning layer (explain): a completed run can be EXPLAINED after the
 verdict - `vcheck.py explain --run <run-dir>`, or `check --explain`
 (runs automatically after a PASS). The explainer produces a meaning
@@ -418,14 +436,34 @@ def grade_critic_test(test_code, code_text, lean_text, run_dir, timeout,
     return info
 
 
-def run_lean(source_text, run_dir, fname, env):
+def run_lean(source_text, run_dir, fname, env, project_root=None):
     """Compile one Lean source file in the run folder.
     Returns {"status": "ran"|"timeout"|"toolchain absent", "exit_code",
     "stdout", "stderr"}. Handles the elan no-default-toolchain fallback:
     when plain `lean` refuses because no default toolchain is set (the
     fleet project pins its own), retry via the first installed toolchain.
     The caller's environment is inherited, so running vcheck under
-    `lake env` makes project imports resolve."""
+    `lake env` makes project imports resolve. When project_root is
+    given, the compile instead goes through `lake env lean` with the
+    project root as cwd - the file compiled is still the run-folder
+    copy, passed by absolute path - mirroring project mode."""
+    if project_root is not None:
+        lake_exe = shutil.which("lake", path=env["PATH"])
+        if not lake_exe:
+            return {"status": "toolchain absent", "exit_code": None,
+                    "stdout": "", "stderr": ""}
+        lfile = run_dir / fname
+        lfile.write_text(source_text)
+        try:
+            proc = subprocess.run([lake_exe, "env", "lean", str(lfile)],
+                                  cwd=str(project_root),
+                                  capture_output=True, text=True,
+                                  timeout=300, env=env)
+            return {"status": "ran", "exit_code": proc.returncode,
+                    "stdout": proc.stdout, "stderr": proc.stderr}
+        except subprocess.TimeoutExpired:
+            return {"status": "timeout", "exit_code": None,
+                    "stdout": "", "stderr": ""}
     lean_exe = shutil.which("lean", path=env["PATH"])
     if not lean_exe:
         return {"status": "toolchain absent", "exit_code": None,
@@ -454,6 +492,178 @@ def run_lean(source_text, run_dir, fname, env):
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "exit_code": None,
                 "stdout": "", "stderr": ""}
+
+
+
+def has_lakefile(d):
+    """True if directory d holds a lakefile (lean or toml flavour)."""
+    return ((d / "lakefile.lean").is_file()
+            or (d / "lakefile.toml").is_file())
+
+
+def lean_imports(text):
+    """Module names imported by a Lean source file, in order of first
+    appearance. Handles `import A`, `import A B C` and leading
+    whitespace. Comments are not parsed: a commented-out import would
+    be probed too, which can only make detection more conservative."""
+    mods = []
+    for line in text.splitlines():
+        m = re.match(r"\s*import\s+(.+)$", line)
+        if not m:
+            continue
+        for tok in m.group(1).split():
+            if re.fullmatch(r"[A-Za-z0-9_.']+", tok) and tok not in mods:
+                mods.append(tok)
+    return mods
+
+
+def _module_olean_in(mod, roots):
+    """True if mod's .olean exists under any of the search roots."""
+    rel = Path(mod.replace(".", "/") + ".olean")
+    return any((Path(r) / rel).is_file() for r in roots)
+
+
+def _caller_search_roots(env):
+    """Lean module search roots of the caller's own environment: the
+    LEAN_PATH entries when set (e.g. vcheck launched under `lake env`),
+    plus the toolchain's own library directory."""
+    roots = []
+    lp = env.get("LEAN_PATH")
+    if lp:
+        roots += [q for q in lp.split(os.pathsep) if q]
+    lean_exe = shutil.which("lean", path=env["PATH"])
+    if lean_exe:
+        prefix = ""
+        try:
+            proc = subprocess.run([lean_exe, "--print-prefix"],
+                                  capture_output=True, text=True,
+                                  timeout=30, env=env)
+            if proc.returncode == 0:
+                prefix = proc.stdout.strip()
+        except Exception:
+            prefix = ""
+        if not prefix:
+            # No default toolchain configured: the bare shim refuses,
+            # and run_lean's compile falls back to the first installed
+            # toolchain - model the same environment here, by asking
+            # that toolchain for its prefix.
+            elan_exe = shutil.which("elan", path=env["PATH"])
+            if elan_exe:
+                try:
+                    listing = subprocess.run(
+                        [elan_exe, "toolchain", "list"],
+                        capture_output=True, text=True, timeout=30,
+                        env=env)
+                    chains = [ln.replace(" (default)", "").strip()
+                              for ln in listing.stdout.splitlines()
+                              if ln.strip()]
+                    if chains:
+                        proc = subprocess.run(
+                            [elan_exe, "run", chains[0], "lean",
+                             "--print-prefix"],
+                            capture_output=True, text=True, timeout=30,
+                            env=env)
+                        if proc.returncode == 0:
+                            prefix = proc.stdout.strip()
+                except Exception:
+                    prefix = ""
+        if prefix:
+            roots.append(str(Path(prefix) / "lib" / "lean"))
+    return roots
+
+
+def _lake_search_roots(root, env):
+    """LEAN_PATH entries of the lake project at root, or None when
+    `lake env` cannot produce them (no lake, bad project, timeout).
+    Bounded: one subprocess, 60 seconds."""
+    lake_exe = shutil.which("lake", path=env["PATH"])
+    if not lake_exe:
+        return None
+    try:
+        proc = subprocess.run([lake_exe, "env", "printenv", "LEAN_PATH"],
+                              cwd=str(root), capture_output=True,
+                              text=True, timeout=60, env=env)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    return [q for q in proc.stdout.strip().split(os.pathsep) if q]
+
+
+def resolve_lean_project(flag_path, lean_path, lean_text, env):
+    """Decide the environment for the check leg's Lean compile.
+
+    Returns (project_root_or_None, compile_mode, record). Resolution
+    order, first hit wins:
+      1. --lean-project flag (a directory holding a lakefile)
+         -> "lake env (flag)". A flag path without a lakefile is
+         recorded and ignored, never silently used.
+      2. The caller's environment already resolves every import of
+         the file (vcheck launched under `lake env`, or a standalone
+         file with no project imports) -> "caller environment",
+         exactly the pre-fix behaviour.
+      3. Bounded auto-detection -> "lake env (detected)": candidate
+         lake roots are (a) the ancestors of the original --lean
+         path that hold a lakefile, nearest first, then (b) the
+         conventional `.oma/formal-conjectures` project under the
+         repo root that directly holds the file's proofs/ or
+         statements/ folder (the Left to Solve layout, where the
+         project is NOT an ancestor of the proof). A candidate is
+         accepted only if its `lake env` search path actually
+         resolves every import of the file - detection never guesses.
+      4. Fallback -> "caller environment" (pre-fix behaviour).
+    The record states what was tried, probe outcomes included; the
+    caller writes it into lean.json."""
+    imports = lean_imports(lean_text)
+    record = {"imports_probed": imports, "candidates": []}
+    if flag_path:
+        fp = Path(flag_path).expanduser()
+        record["flag"] = str(fp)
+        if fp.is_dir() and has_lakefile(fp):
+            return fp, "lake env (flag)", record
+        record["flag_error"] = ("--lean-project path is not a directory "
+                                "holding a lakefile; flag ignored")
+    roots = _caller_search_roots(env)
+    record["caller_env_roots"] = roots
+    if all(_module_olean_in(m, roots) for m in imports):
+        record["caller_env_resolves"] = True
+        return None, "caller environment", record
+    record["caller_env_resolves"] = False
+    candidates = []
+    if lean_path:
+        lp = Path(lean_path).expanduser().resolve()
+        for anc in lp.parents:
+            if has_lakefile(anc):
+                candidates.append((anc, "ancestor lakefile"))
+        for anc in lp.parents:
+            rel = lp.relative_to(anc)
+            if len(rel.parts) >= 2 and rel.parts[0] in ("proofs",
+                                                        "statements"):
+                oma = anc / ".oma" / "formal-conjectures"
+                if oma.is_dir() and has_lakefile(oma):
+                    candidates.append(
+                        (oma, ".oma/formal-conjectures convention"))
+    seen = set()
+    for cand, source in candidates:
+        if str(cand) in seen:
+            continue
+        seen.add(str(cand))
+        entry = {"root": str(cand), "source": source}
+        croots = _lake_search_roots(cand, env)
+        if croots is None:
+            entry["probe"] = "lake env unavailable"
+        else:
+            missing = [m for m in imports
+                       if not _module_olean_in(m, croots)]
+            if missing:
+                entry["probe"] = "imports unresolved"
+                entry["missing"] = missing
+            else:
+                entry["probe"] = "all imports resolve"
+                record["candidates"].append(entry)
+                return cand, "lake env (detected)", record
+        record["candidates"].append(entry)
+    return None, "caller environment", record
 
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -3484,6 +3694,11 @@ def main():
                    help="theorem/lemma name the Lean file must declare; "
                         "binds the formal leg to the claim and triggers the "
                         "#print axioms probe")
+    c.add_argument("--lean-project", default=None,
+                   help="lake project root for the Lean leg: compile and "
+                        "axiom probe run via `lake env lean` from this "
+                        "directory (default: bounded auto-detection from "
+                        "the --lean path, else the caller's environment)")
     c.add_argument("--timeout", type=int, default=30, help="per-code-run timeout seconds")
     c.add_argument("--critic", choices=["api", "agent"], default=None,
                    help="critic mode: api (default; configured backend) or agent (file exchange in the run folder)")
@@ -3625,6 +3840,18 @@ def main():
         elan_bin = Path.home() / ".elan" / "bin"
         env = dict(os.environ)
         env["PATH"] = str(elan_bin) + os.pathsep + env.get("PATH", "")
+        # Compile environment: an explicit --lean-project, a detected
+        # lake project, or the caller's environment (see
+        # resolve_lean_project). Recorded in lean.json either way, so
+        # a lean leg that ran in the wrong environment is visible as
+        # itself in the record.
+        project_root, compile_mode, proj_rec = resolve_lean_project(
+            args.lean_project, args.lean, lean_text, env)
+        lean_info["compile_mode"] = compile_mode
+        lean_info["lean_project"] = (str(project_root)
+                                     if project_root is not None
+                                     else None)
+        lean_info["lean_project_detection"] = proj_rec
         # Binding (step 2): the file must be what the claim says it is -
         # no sorry/admit/axiom shortcuts, and (with --expect-theorem)
         # the named theorem must actually be declared in the file.
@@ -3646,7 +3873,8 @@ def main():
             lean_info["status"] = "binding-fail"
             write_json(run_dir / "lean.json", lean_info)
         else:
-            r = run_lean(lean_text, run_dir, "check.lean", env)
+            r = run_lean(lean_text, run_dir, "check.lean", env,
+                         project_root=project_root)
             (run_dir / "lean_stdout.txt").write_text(r["stdout"])
             (run_dir / "lean_stderr.txt").write_text(r["stderr"])
             lean_info.update({"status": r["status"],
@@ -3675,7 +3903,8 @@ def main():
                     lean_info["qualified_name"] = qualified
                     probe_src = (lean_text.rstrip("\n")
                                  + "\n#print axioms %s\n" % qualified)
-                    p = run_lean(probe_src, run_dir, "axioms_probe.lean", env)
+                    p = run_lean(probe_src, run_dir, "axioms_probe.lean",
+                                 env, project_root=project_root)
                     (run_dir / "axioms_probe_stdout.txt").write_text(p["stdout"])
                     (run_dir / "axioms_probe_stderr.txt").write_text(p["stderr"])
                     axioms = None
