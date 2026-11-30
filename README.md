@@ -319,6 +319,19 @@ matchings in subcubic graphs), also solved for the first time on
 Left to Solve - a 2,388-line proof, verified and explained the same
 way, in a run whose Lean leg used vcheck's compile-environment
 auto-detection in a plain shell.
+`vp-vnp-vcheck.md` is a third complete run report, on the largest
+claim vcheck has examined: Claude's claimed proof of Valiant's
+conjecture VP != VNP over every field (Anthropic, released
+2026-11-23 with the statement that no human mathematician had
+checked the proof). The whole 324-file, 72,932-line formalization
+was built on a consumer laptop (25m39s), the four headline theorems
+audited to exactly the three standard axioms, and both critics
+attacked the definitions rather than the proof - the circuit model,
+VNP's definition, the bound's shape, the characteristic
+carve-outs, the border-circuit notion - and found them faithful.
+The report also records, in full, a first run that failed on a
+vcheck bug (a namespace-blind binding scan) and the fix that
+followed it.
 `resp_explainer_true.json` is an example agent-mode explainer
 response in the exact shape the explainer chair accepts.
 

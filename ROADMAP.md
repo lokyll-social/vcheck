@@ -151,6 +151,17 @@ perfection.
   project whose dependencies are not built yet will not resolve
   its imports and falls back to the caller's environment, exactly
   as before.
+- **Namespace-aware statement binding. Built.** The check leg's
+  `--expect-theorem` binding originally matched only a theorem name
+  written literally in the source, so a theorem declared bare
+  inside a `namespace` block (Anthropic's vp-vnp `Solution.lean`
+  declares `mainTheorem` under `namespace Solution`) read as "not
+  declared" and failed a sound artifact. The binding check now
+  also resolves the name through the namespace-stack inventory
+  (`lean_theorem_inventory`), so the qualified name is found
+  however the file assembles it. Found by the first vp-vnp run
+  (recorded in `demos/vp-vnp-vcheck.md`, run A); the fixed code
+  produced run B's PASS.
 
 No dates are promised. Each phase lands when it survives the same
 standard the tool applies to everything else: executed, recorded,

@@ -684,9 +684,16 @@ def scan_lean_source(text):
 
 
 def lean_declares_theorem(text, name):
-    """True if the file declares a theorem/lemma with exactly this name."""
+    """True if the file declares a theorem/lemma with exactly this name.
+
+    The name may be written literally (``theorem OMA.solution``) or
+    assembled by a namespace block (``namespace Solution`` around a
+    bare ``theorem mainTheorem`` declares ``Solution.mainTheorem``);
+    the namespace-stack inventory resolves the second form."""
     pat = r"(?:theorem|lemma)\s+" + re.escape(name) + r"(?![\w.'])"
-    return re.search(pat, text) is not None
+    if re.search(pat, text) is not None:
+        return True
+    return name in lean_theorem_inventory(text)
 
 
 def lean_qualified_name(text, name):
