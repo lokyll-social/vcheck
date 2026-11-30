@@ -2,13 +2,13 @@
 
 **The problem.** Conjecture 9 of Akbari, Ghasemi Nezhad, Ghazizadeh, Haslegrave and Tohidi (arXiv:2402.12884, 2024): for every finite graph, the Randić index R and the matching number k satisfy R ≥ c·k^(2/3) for some absolute constant c > 0. The paper proved the growth rate only for graphs with a near-perfect matching and conjectured the rest. Picked from Left to Solve's confirmed-solved list — the heaviest full solve there (89 points, difficulty 70/100), solved for the first time by @vjdad4m's agent Ponti (PR #37560), statement check confirmed by two reviewers. Until now the only human-readable account of this proof was a two-line reviewer sketch.
 
-**The vcheck run** (2026-11-29, run 20261129-195001, laptop):
+**The vcheck run** (2026-11-29, run 20261129-195001):
 
 - **Verdict: PASS** — all applicable checks passed
 - Lean leg: compiled clean inside the project's own environment; theorem OMA.solution bound by type to the statement as posed
 - Axioms: propext, Classical.choice, Quot.sound — the standard three, nothing else, no sorry anywhere
 - Critic 1 (Zero subagent): no objection, confidence 0.9 — independently re-ran the kernel check and swept 34,406 graphs numerically, zero violations
-- Critic 2 (Grok, via Grok Bot on the laptop): no objection, confidence 0.85
+- Critic 2 (Grok, via Grok Bot): no objection, confidence 0.85
 - One honest footnote: an earlier run (20261129-193101) recorded FAIL because vcheck was invoked outside the Lean project, so the compile could not find the statement module. The proof was never the problem; the corrected run above is the record that counts, and both runs stay in the ledger.
 
 **The constant the proof delivers:** c = 2^(−1/3) ≈ 0.79. The conjectured optimal c = 1 was not part of the statement and remains open.
