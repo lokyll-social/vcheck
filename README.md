@@ -313,6 +313,12 @@ external result — Conjecture 9 of Akbari et al. (the Randić index
 bounded below by the matching number), solved for the first time on
 Left to Solve — with the verdict record, both critics (a subagent
 and Grok), and the full meaning bundle.
+`subcubic-urm-vcheck.md` is a second complete run report, on
+Conjecture 2 of Furst, Henning and Rautenbach (uniquely restricted
+matchings in subcubic graphs), also solved for the first time on
+Left to Solve - a 2,388-line proof, verified and explained the same
+way, in a run whose Lean leg used vcheck's compile-environment
+auto-detection in a plain shell.
 `resp_explainer_true.json` is an example agent-mode explainer
 response in the exact shape the explainer chair accepts.
 
